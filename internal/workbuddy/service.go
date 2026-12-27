@@ -108,24 +108,29 @@ type Service struct {
 	refreshes     map[string]*refreshAccount
 	compatibility chatCompatibility
 
-	cfgMu         sync.RWMutex
-	cfg           PluginConfig
-	configPath    string
-	hostCall      func(string, []byte) ([]byte, error)
-	acctLocks     map[string]*sync.Mutex
-	billingMu     sync.RWMutex
-	billingCache  map[string]AccountBillingSnapshot
-	schedMu       sync.Mutex
-	schedStarted  bool
-	schedWake     chan struct{}
-	schedState    SchedulerStatus
-	schedPath     string
-	usage         *usageTracker
-	cooldownMu    sync.Mutex
+	cfgMu             sync.RWMutex
+	cfg               PluginConfig
+	configPath        string
+	hostCall          func(string, []byte) ([]byte, error)
+	acctLocks         map[string]*sync.Mutex
+	billingMu         sync.RWMutex
+	billingCache      map[string]AccountBillingSnapshot
+	schedMu           sync.Mutex
+	schedStarted      bool
+	schedWake         chan struct{}
+	schedState        SchedulerStatus
+	schedPath         string
+	usage             *usageTracker
+	cooldownMu        sync.Mutex
 	cooldowns         map[modelCooldownKey]ModelCooldown
 	upstreamCooldowns map[modelCooldownKey]ModelCooldown
-	guardMu       sync.Mutex
-	guardFailures map[string]time.Time
+	upstreamStrikes   map[modelCooldownKey]int
+	fallbackSticky    map[modelCooldownKey]fallbackStickyState
+	channelBreaker    map[string]channelBreakerState
+	passiveRefreshAt  map[string]time.Time
+	cooldownsPath     string
+	guardMu           sync.Mutex
+	guardFailures     map[string]time.Time
 }
 
 func New() *Service {
@@ -154,6 +159,10 @@ func New() *Service {
 			s.schedState.LastRunSummary = loaded.LastRunSummary
 		}
 	}
+	s.cooldownsPath = DefaultCooldownsPath()
+	if s.cooldownsPath != "" {
+		s.loadCooldownsFromFile(s.cooldownsPath)
+	}
 	return s
 }
 
@@ -179,6 +188,10 @@ func (s *Service) Close() {
 		s.cooldownMu.Lock()
 		s.cooldowns = nil
 		s.upstreamCooldowns = nil
+		s.upstreamStrikes = nil
+		s.fallbackSticky = nil
+		s.channelBreaker = nil
+		s.passiveRefreshAt = nil
 		s.cooldownMu.Unlock()
 		s.guardMu.Lock()
 		s.guardFailures = nil

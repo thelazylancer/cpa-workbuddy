@@ -14,7 +14,7 @@ type chatStrategyKey struct {
 }
 
 type chatStrategy struct {
-	comma, system, afterTools bool
+	comma, system, afterTools, obfuscateTools, unflagMessages bool
 }
 
 type chatCompatibility struct {
@@ -52,10 +52,12 @@ func (c *chatCompatibility) remember(key chatStrategyKey, value chatStrategy) {
 		}
 		c.entries[key] = value
 	}
-	if key.system != "" && (value.comma || value.system) {
+	if key.system != "" && (value.comma || value.system || value.obfuscateTools || value.unflagMessages) {
 		stored := c.entries[key]
 		stored.comma = stored.comma || value.comma
 		stored.system = stored.system || value.system
+		stored.obfuscateTools = stored.obfuscateTools || value.obfuscateTools
+		stored.unflagMessages = stored.unflagMessages || value.unflagMessages
 		put(key, stored)
 	}
 	if value.afterTools {
@@ -73,6 +75,28 @@ func (c *chatCompatibility) clear() {
 }
 
 func (prepared *preparedChat) applyStrategy(strategy chatStrategy) error {
+	if prepared.messages {
+		if strategy.unflagMessages {
+			changed, err := unflagMessagesBody(prepared.body)
+			if err != nil {
+				return err
+			}
+			prepared.tried.unflagMessages = changed
+			prepared.strategy.unflagMessages = changed
+		}
+		if strategy.obfuscateTools && prepared.toolObfuscationMode != ToolObfuscationOff {
+			names, changed, err := obfuscateMessagesTools(prepared.body)
+			if err != nil {
+				return err
+			}
+			if changed {
+				prepared.toolNames = names
+			}
+			prepared.tried.obfuscateTools = changed
+			prepared.strategy.obfuscateTools = changed
+		}
+		return nil
+	}
 	if strategy.system {
 		changed, err := moveChatSystem(prepared.body)
 		if err != nil {
@@ -89,6 +113,17 @@ func (prepared *preparedChat) applyStrategy(strategy chatStrategy) error {
 		prepared.tried.comma = changed
 		prepared.strategy.comma = system
 	}
+	if strategy.obfuscateTools && prepared.toolObfuscationMode != ToolObfuscationOff {
+		names, changed, err := obfuscateChatTools(prepared.body, prepared.toolNames)
+		if err != nil {
+			return err
+		}
+		if changed {
+			prepared.toolNames = names
+		}
+		prepared.tried.obfuscateTools = changed
+		prepared.strategy.obfuscateTools = changed
+	}
 	if strategy.afterTools {
 		changed, err := replyChatAfterTools(prepared.body)
 		if err != nil {
@@ -102,6 +137,25 @@ func (prepared *preparedChat) applyStrategy(strategy chatStrategy) error {
 
 func (prepared *preparedChat) correct(refused, afterTools bool) (bool, error) {
 	if prepared.messages {
+		if refused && !prepared.tried.unflagMessages {
+			prepared.tried.unflagMessages = true
+			changed, err := unflagMessagesBody(prepared.body)
+			if err != nil || changed {
+				prepared.strategy.unflagMessages = changed
+				return changed, err
+			}
+		}
+		if refused && !prepared.tried.obfuscateTools && prepared.toolObfuscationMode != ToolObfuscationOff {
+			prepared.tried.obfuscateTools = true
+			names, changed, err := obfuscateMessagesTools(prepared.body)
+			if err != nil || changed {
+				if changed {
+					prepared.toolNames = names
+				}
+				prepared.strategy.obfuscateTools = changed
+				return changed, err
+			}
+		}
 		return false, nil
 	}
 	if refused && !prepared.tried.comma {
@@ -120,6 +174,17 @@ func (prepared *preparedChat) correct(refused, afterTools bool) (bool, error) {
 			return changed, err
 		}
 	}
+	if refused && !prepared.tried.obfuscateTools && prepared.toolObfuscationMode != ToolObfuscationOff {
+		prepared.tried.obfuscateTools = true
+		names, changed, err := obfuscateChatTools(prepared.body, prepared.toolNames)
+		if err != nil || changed {
+			if changed {
+				prepared.toolNames = names
+			}
+			prepared.strategy.obfuscateTools = changed
+			return changed, err
+		}
+	}
 	if afterTools && !prepared.tried.afterTools {
 		prepared.tried.afterTools = true
 		changed, err := replyChatAfterTools(prepared.body)
@@ -132,7 +197,13 @@ func (prepared *preparedChat) correct(refused, afterTools bool) (bool, error) {
 }
 
 func (prepared *preparedChat) encodeBody() error {
-	payload, err := json.Marshal(prepared.body)
+	var payload []byte
+	var err error
+	if prepared.messages {
+		payload, err = json.Marshal(prepared.body)
+	} else {
+		payload, err = marshalOrderedChatBody(prepared.body)
+	}
 	if err != nil {
 		return failure("invalid_request", "cannot encode WorkBuddy request", 400)
 	}

@@ -11,41 +11,58 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
 const (
-	DefaultAutoCheckinTime      = "09:00"
-	AutoCheckinJitter           = 3 * 3600 // +/- 3 hours in seconds
-	DefaultQuotaGuardTTLSeconds = 300
-	MinQuotaGuardTTLSeconds     = 10
-	MaxQuotaGuardTTLSeconds     = 86400
-	FallbackModeOff             = "off"
-	FallbackModeNovice          = "novice"
-	FallbackModeAdvanced        = "advanced"
-	FallbackModePure            = "pure"
-	FallbackModeSmart           = "smart"
-	DefaultFallbackFreeModels   = "hy4.1-flash,kimi-k3.2-flash"
-	DefaultFallbackPaidModel    = "deepseek-v4.1-flash-sg"
+	DefaultAutoCheckinTime           = "09:00"
+	AutoCheckinJitter                = 3 * 3600 // +/- 3 hours in seconds
+	DefaultQuotaGuardTTLSeconds      = 300
+	MinQuotaGuardTTLSeconds          = 10
+	MaxQuotaGuardTTLSeconds          = 86400
+	FallbackModeOff                  = "off"
+	FallbackModeNovice               = "novice"
+	FallbackModeAdvanced             = "advanced"
+	FallbackModePure                 = "pure"
+	FallbackModeSmart                = "smart"
+	DefaultFallbackFreeModels        = "hy4.1-flash,kimi-k3.2-flash"
+	DefaultFallbackPaidModel         = "deepseek-v4.1-flash-sg"
+	TitleInterceptOff                = "off"
+	TitleInterceptLocal              = "local"
+	TitleInterceptFallback           = "fallback"
+	ToolObfuscationAuto              = "auto"
+	ToolObfuscationAlways            = "always"
+	ToolObfuscationOff               = "off"
+	MinFirstEventTimeoutSeconds      = 5
+	MaxFirstEventTimeoutSeconds      = 600
+	DefaultFallbackFirstEventTimeout = 45 * time.Second
 )
 const ConfigPathEnv = "CPA_WORKBUDDY_CONFIG_PATH"
 
 // PluginConfig holds plugin-level runtime settings configured under
 // plugins.configs.cpa-workbuddy or the embedded control panel.
 type PluginConfig struct {
-	CNModelPrefix         bool    `json:"cn_model_prefix" yaml:"cn_model_prefix"`
-	IntlModelPrefix       bool    `json:"intl_model_prefix" yaml:"intl_model_prefix"`
-	SmartModelAggregation bool    `json:"smart_model_aggregation" yaml:"smart_model_aggregation"`
-	BlockPaidAfterFree    bool    `json:"block_paid_after_free" yaml:"block_paid_after_free"`
-	ExcludeAutoModels     bool    `json:"exclude_auto_models" yaml:"exclude_auto_models"`
-	AutoCheckinEnabled    bool    `json:"auto_checkin_enabled" yaml:"auto_checkin_enabled"`
-	AutoCheckinTime       string  `json:"auto_checkin_time" yaml:"auto_checkin_time"`
-	MinCreditThreshold    float64 `json:"min_credit_threshold" yaml:"min_credit_threshold"`
-	QuotaGuardTTLSeconds  int     `json:"quota_guard_ttl_seconds" yaml:"quota_guard_ttl_seconds"`
-	FallbackMode          string  `json:"fallback_mode" yaml:"fallback_mode"`
-	FallbackFreeModels    string  `json:"fallback_free_models" yaml:"fallback_free_models"`
-	FallbackPaidModel     string  `json:"fallback_paid_model" yaml:"fallback_paid_model"`
+	CNModelPrefix            bool    `json:"cn_model_prefix" yaml:"cn_model_prefix"`
+	IntlModelPrefix          bool    `json:"intl_model_prefix" yaml:"intl_model_prefix"`
+	SmartModelAggregation    bool    `json:"smart_model_aggregation" yaml:"smart_model_aggregation"`
+	BlockPaidAfterFree       bool    `json:"block_paid_after_free" yaml:"block_paid_after_free"`
+	ExcludeAutoModels        bool    `json:"exclude_auto_models" yaml:"exclude_auto_models"`
+	AutoCheckinEnabled       bool    `json:"auto_checkin_enabled" yaml:"auto_checkin_enabled"`
+	AutoCheckinTime          string  `json:"auto_checkin_time" yaml:"auto_checkin_time"`
+	MinCreditThreshold       float64 `json:"min_credit_threshold" yaml:"min_credit_threshold"`
+	QuotaGuardTTLSeconds     int     `json:"quota_guard_ttl_seconds" yaml:"quota_guard_ttl_seconds"`
+	FallbackMode             string  `json:"fallback_mode" yaml:"fallback_mode"`
+	FallbackFreeModels       string  `json:"fallback_free_models" yaml:"fallback_free_models"`
+	FallbackPaidModel        string  `json:"fallback_paid_model" yaml:"fallback_paid_model"`
+	FallbackPrimaryModels    string  `json:"fallback_primary_models,omitempty" yaml:"fallback_primary_models"`
+	FirstEventTimeoutSeconds int     `json:"first_event_timeout_seconds,omitempty" yaml:"first_event_timeout_seconds"`
+	TitleInterceptionMode    string  `json:"title_interception_mode,omitempty" yaml:"title_interception_mode"`
+	ToolObfuscationMode      string  `json:"tool_obfuscation_mode,omitempty" yaml:"tool_obfuscation_mode"`
+	StreamResumeEnabled      bool    `json:"stream_resume_enabled,omitempty" yaml:"stream_resume_enabled"`
+	ClientAppVersion         string  `json:"client_app_version,omitempty" yaml:"client_app_version"`
+	ClientCLIVersion         string  `json:"client_cli_version,omitempty" yaml:"client_cli_version"`
 }
 
 // ConfigField describes a plugin configuration field exposed in plugin.register metadata.
@@ -151,6 +168,50 @@ func ConfigFields() []ConfigField {
 			Default:     DefaultFallbackPaidModel,
 			Description: "Credit-consuming fallback model used when credits >= min_credit_threshold (e.g. deepseek-v4.1-flash-sg)",
 		},
+		{
+			Name:        "fallback_primary_models",
+			Type:        "string",
+			Default:     "",
+			Description: "Comma-separated primary models that trigger per-account fallback (empty defaults to deepseek-v4.1-flash; * matches any free model)",
+		},
+		{
+			Name:        "first_event_timeout_seconds",
+			Type:        "number",
+			Default:     0,
+			Description: "Streaming first effective output wait limit in seconds before committing downstream (0 disables outside fallback mode; 5-600)",
+		},
+		{
+			Name:        "title_interception_mode",
+			Type:        "string",
+			Default:     TitleInterceptOff,
+			EnumValues:  []string{TitleInterceptOff, TitleInterceptLocal, TitleInterceptFallback},
+			Description: "How to handle client session-title generation requests: off / local (synthesize locally) / fallback (synthesize on 429 or upstream failure)",
+		},
+		{
+			Name:        "tool_obfuscation_mode",
+			Type:        "string",
+			Default:     ToolObfuscationAuto,
+			EnumValues:  []string{ToolObfuscationAuto, ToolObfuscationAlways, ToolObfuscationOff},
+			Description: "Reversible opaque tool renaming + NBSP description shaping: auto (on 11128 retry) / always / off",
+		},
+		{
+			Name:        "stream_resume_enabled",
+			Type:        "boolean",
+			Default:     false,
+			Description: "Best-effort single continuation for unexpectedly interrupted free-model OpenAI Chat text streams",
+		},
+		{
+			Name:        "client_app_version",
+			Type:        "string",
+			Default:     "",
+			Description: "Optional override for WorkBuddy client app version sent in User-Agent and X-IDE-Version (empty uses built-in default)",
+		},
+		{
+			Name:        "client_cli_version",
+			Type:        "string",
+			Default:     "",
+			Description: "Optional override for WorkBuddy CLI version sent in User-Agent (empty uses built-in default)",
+		},
 	}
 }
 
@@ -192,6 +253,32 @@ func normalizeConfig(cfg PluginConfig) (PluginConfig, error) {
 	}
 	cfg.FallbackFreeModels = normalizeModelListCSV(cfg.FallbackFreeModels)
 	cfg.FallbackPaidModel = strings.TrimSpace(cfg.FallbackPaidModel)
+	cfg.FallbackPrimaryModels = normalizeModelListCSV(cfg.FallbackPrimaryModels)
+	if cfg.FirstEventTimeoutSeconds != 0 && (cfg.FirstEventTimeoutSeconds < MinFirstEventTimeoutSeconds || cfg.FirstEventTimeoutSeconds > MaxFirstEventTimeoutSeconds) {
+		return PluginConfig{}, failure("invalid_config", fmt.Sprintf("first_event_timeout_seconds must be 0 or between %d and %d", MinFirstEventTimeoutSeconds, MaxFirstEventTimeoutSeconds), 400)
+	}
+	titleMode := strings.ToLower(strings.TrimSpace(cfg.TitleInterceptionMode))
+	switch titleMode {
+	case "", TitleInterceptOff, TitleInterceptLocal, TitleInterceptFallback:
+		cfg.TitleInterceptionMode = titleMode
+	default:
+		return PluginConfig{}, failure("invalid_config", "title_interception_mode must be one of off, local, fallback", 400)
+	}
+	obfMode := strings.ToLower(strings.TrimSpace(cfg.ToolObfuscationMode))
+	switch obfMode {
+	case "", ToolObfuscationAuto, ToolObfuscationAlways, ToolObfuscationOff:
+		cfg.ToolObfuscationMode = obfMode
+	default:
+		return PluginConfig{}, failure("invalid_config", "tool_obfuscation_mode must be one of auto, always, off", 400)
+	}
+	cfg.ClientAppVersion = strings.TrimSpace(cfg.ClientAppVersion)
+	if cfg.ClientAppVersion != "" && (!safeValue(cfg.ClientAppVersion) || len(cfg.ClientAppVersion) > 32) {
+		return PluginConfig{}, failure("invalid_config", "client_app_version must be a safe header value up to 32 bytes", 400)
+	}
+	cfg.ClientCLIVersion = strings.TrimSpace(cfg.ClientCLIVersion)
+	if cfg.ClientCLIVersion != "" && (!safeValue(cfg.ClientCLIVersion) || len(cfg.ClientCLIVersion) > 32) {
+		return PluginConfig{}, failure("invalid_config", "client_cli_version must be a safe header value up to 32 bytes", 400)
+	}
 	return cfg, nil
 }
 
@@ -366,6 +453,42 @@ func (s *Service) smartModelAggregationEnabled() bool {
 
 func (s *Service) excludeAutoModelsEnabled() bool {
 	return s.Config().ExcludeAutoModels
+}
+
+func (s *Service) effectiveAppVersion() string {
+	if v := strings.TrimSpace(s.Config().ClientAppVersion); v != "" {
+		return v
+	}
+	return appVersion
+}
+
+func (s *Service) effectiveCLIVersion() string {
+	if v := strings.TrimSpace(s.Config().ClientCLIVersion); v != "" {
+		return v
+	}
+	return cliVersion
+}
+
+func (s *Service) effectiveTitleMode() string {
+	switch strings.ToLower(strings.TrimSpace(s.Config().TitleInterceptionMode)) {
+	case TitleInterceptLocal:
+		return TitleInterceptLocal
+	case TitleInterceptFallback:
+		return TitleInterceptFallback
+	default:
+		return TitleInterceptOff
+	}
+}
+
+func (s *Service) effectiveToolObfuscationMode() string {
+	switch strings.ToLower(strings.TrimSpace(s.Config().ToolObfuscationMode)) {
+	case ToolObfuscationAlways:
+		return ToolObfuscationAlways
+	case ToolObfuscationOff:
+		return ToolObfuscationOff
+	default:
+		return ToolObfuscationAuto
+	}
 }
 
 func parseClockHHMM(value string) (int, int, error) {

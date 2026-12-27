@@ -23,7 +23,7 @@ type messagesBlock struct {
 
 // consumeMessagesStream preserves native event order. Only aggregation retains
 // text, signatures and argument bodies; streaming retains bounded protocol state.
-func consumeMessagesStream(read func() ([]byte, bool, error), model string, emit func([]byte) error) ([]byte, error) {
+func consumeMessagesStream(read func() ([]byte, bool, error), model string, toolNames map[string]string, emit func([]byte) error) ([]byte, error) {
 	malformed := func() error {
 		return failure("upstream_stream_malformed", "WorkBuddy returned an invalid Messages stream", 502)
 	}
@@ -186,6 +186,20 @@ func consumeMessagesStream(read func() ([]byte, bool, error), model string, emit
 					id, ok := messagesText(fields["id"])
 					if len(input) < 2 || input[0] != '{' || !ok || id == "" || !messagesString(fields["name"], true) {
 						return false, malformed()
+					}
+					if len(toolNames) > 0 {
+						wireName, _ := messagesText(fields["name"])
+						restored := resolveRestoredToolName(wireName, toolNames)
+						if restored != wireName {
+							if encoded, err := json.Marshal(restored); err == nil {
+								fields["name"] = encoded
+								if emit == nil {
+									block.fields["name"] = encoded
+								} else if encodedBlock, err := json.Marshal(fields); err == nil {
+									chunk["content_block"] = encodedBlock
+								}
+							}
+						}
 					}
 					block.inputEmpty = len(bytes.TrimSpace(input[1:len(input)-1])) == 0
 					if toolIDs[id] {

@@ -3664,10 +3664,103 @@
               <div class="field-row">
                 <div class="field-copy">
                   <label class="field-title" for="cfgQuotaGuardTTL">额度缓存有效期 (秒)</label>
-                  <span class="field-hint">缓存期内复用快照且不按单次请求实时扣减，过期后在下一次付费模型请求前重新查询（10–86400）；高频消耗可适当缩短该值或留足阈值余量，查询失败默认放行并记录告警</span>
+                  <span class="field-hint">缓存期内复用快照并按单次请求倍率进行本地乐观预扣减，低于阈值或过期后在下一次付费模型请求前拦截/重新查询（10–86400）；查询失败默认放行并记录告警</span>
                 </div>
                 <div class="field-control">
                   <input type="number" id="cfgQuotaGuardTTL" class="cp-input config-time-input" value="300" min="10" max="86400" step="1" oninput="onConfigFormInput()">
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-card">
+            <div class="section-card-header">
+              <span class="section-index-badge">04</span>
+              <div class="section-card-heading">
+                <h3 class="section-card-title">高级策略与防风控</h3>
+                <p class="section-card-desc">控制回退触发范围、流式首字超时守卫、标题请求拦截、工具名混淆、免费流断流续传及客户端版本头覆盖。</p>
+              </div>
+            </div>
+
+            <div class="field-list">
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgFallbackPrimaryModels">触发回退的主模型</label>
+                  <span class="field-hint">逗号分隔模型 ID；留空默认仅 deepseek-v4.1-flash，填 * 匹配账号内所有免费模型</span>
+                </div>
+                <div class="field-control">
+                  <input type="text" id="cfgFallbackPrimaryModels" class="cp-input" style="min-width: 240px;" placeholder="deepseek-v4.1-flash 或 *" oninput="onConfigFormInput()">
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgFirstEventTimeout">流式首有效输出超时 (秒)</label>
+                  <span class="field-hint">提交流头前等待首个有效 SSE 事件的上限（0 表示仅回退模式下默认 45s；可选 5–600）</span>
+                </div>
+                <div class="field-control">
+                  <input type="number" id="cfgFirstEventTimeout" class="cp-input config-time-input" value="0" min="0" max="600" step="1" oninput="onConfigFormInput()">
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgTitleInterceptionMode">会话标题请求拦截</label>
+                  <span class="field-hint">避免客户端自动生成的标题请求消耗付费积分与频率配额</span>
+                </div>
+                <div class="field-control">
+                  <select id="cfgTitleInterceptionMode" class="cp-input" style="min-width: 240px;" onchange="onConfigFormInput()">
+                    <option value="off">关闭（正常转发）</option>
+                    <option value="local">本地直接合成（0 积分）</option>
+                    <option value="fallback">仅限流/失败时本地兜底</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgToolObfuscationMode">工具名混淆与 NBSP 整形</label>
+                  <span class="field-hint">可逆映射为 mcp_&lt;hash&gt; 并替换工具描述空格，降低外部 Agent 特征触发 11128</span>
+                </div>
+                <div class="field-control">
+                  <select id="cfgToolObfuscationMode" class="cp-input" style="min-width: 240px;" onchange="onConfigFormInput()">
+                    <option value="auto">自动（触发 11128 时启用，推荐）</option>
+                    <option value="always">始终开启</option>
+                    <option value="off">关闭</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgStreamResumeEnabled">免费模型断流自动续传</label>
+                  <span class="field-hint">仅对免费模型纯文本单 choice OpenAI Chat 流在意外 EOF 后尽力续拉一次</span>
+                </div>
+                <div class="field-control">
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="cfgStreamResumeEnabled" onchange="onConfigFormInput()">
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgClientAppVersion">客户端 App 版本覆盖</label>
+                  <span class="field-hint">遇 10085 拒收旧版本时可热更新；留空使用内置默认值</span>
+                </div>
+                <div class="field-control">
+                  <input type="text" id="cfgClientAppVersion" class="cp-input config-time-input" maxlength="32" placeholder="5.9.3" oninput="onConfigFormInput()">
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgClientCLIVersion">客户端 CLI 版本覆盖</label>
+                  <span class="field-hint">覆盖 User-Agent 中的 CLI/ 版本号；留空使用内置默认值</span>
+                </div>
+                <div class="field-control">
+                  <input type="text" id="cfgClientCLIVersion" class="cp-input config-time-input" maxlength="32" placeholder="2.165.0" oninput="onConfigFormInput()">
                 </div>
               </div>
             </div>
@@ -5632,7 +5725,14 @@
         quota_guard_ttl_seconds: Number(el("cfgQuotaGuardTTL").value.trim()),
         fallback_mode: el("cfgFallbackMode").value || "off",
         fallback_free_models: el("cfgFallbackFreeModels").value.trim(),
-        fallback_paid_model: el("cfgFallbackPaidModel").value.trim()
+        fallback_paid_model: el("cfgFallbackPaidModel").value.trim(),
+        fallback_primary_models: el("cfgFallbackPrimaryModels").value.trim(),
+        first_event_timeout_seconds: Number(el("cfgFirstEventTimeout").value.trim() || "0"),
+        title_interception_mode: el("cfgTitleInterceptionMode").value || "off",
+        tool_obfuscation_mode: el("cfgToolObfuscationMode").value || "auto",
+        stream_resume_enabled: el("cfgStreamResumeEnabled").checked,
+        client_app_version: el("cfgClientAppVersion").value.trim(),
+        client_cli_version: el("cfgClientCLIVersion").value.trim()
       };
     }
 
@@ -5643,6 +5743,9 @@
       const ttlRaw = el("cfgQuotaGuardTTL").value.trim();
       const ttl = cur.quota_guard_ttl_seconds;
       const validTTL = ttlRaw !== "" && Number.isInteger(ttl) && ttl >= 10 && ttl <= 86400;
+      const feRaw = el("cfgFirstEventTimeout").value.trim();
+      const fe = cur.first_event_timeout_seconds;
+      const validFirstEvent = feRaw === "" || (Number.isInteger(fe) && (fe === 0 || (fe >= 5 && fe <= 600)));
       const thresholdInput = el("cfgMinCreditThreshold");
       if (thresholdInput) {
         if (validThreshold) thresholdInput.removeAttribute("aria-invalid");
@@ -5652,6 +5755,11 @@
       if (ttlInput) {
         if (validTTL) ttlInput.removeAttribute("aria-invalid");
         else ttlInput.setAttribute("aria-invalid", "true");
+      }
+      const feInput = el("cfgFirstEventTimeout");
+      if (feInput) {
+        if (validFirstEvent) feInput.removeAttribute("aria-invalid");
+        else feInput.setAttribute("aria-invalid", "true");
       }
       const preview = el("creditGuardPreview");
       if (preview) {
@@ -5663,7 +5771,7 @@
           preview.textContent = `低于 ${threshold} credits 的账号将跳过需消耗积分的模型请求`;
         }
       }
-      return { validThreshold, validTTL, valid: validThreshold && validTTL };
+      return { validThreshold, validTTL, validFirstEvent, valid: validThreshold && validTTL && validFirstEvent };
     }
 
     function onConfigFormInput() {
@@ -5685,7 +5793,14 @@
         cur.quota_guard_ttl_seconds !== savedConfigSnapshot.quota_guard_ttl_seconds ||
         cur.fallback_mode !== savedConfigSnapshot.fallback_mode ||
         cur.fallback_free_models !== savedConfigSnapshot.fallback_free_models ||
-        cur.fallback_paid_model !== savedConfigSnapshot.fallback_paid_model;
+        cur.fallback_paid_model !== savedConfigSnapshot.fallback_paid_model ||
+        cur.fallback_primary_models !== savedConfigSnapshot.fallback_primary_models ||
+        cur.first_event_timeout_seconds !== savedConfigSnapshot.first_event_timeout_seconds ||
+        cur.title_interception_mode !== savedConfigSnapshot.title_interception_mode ||
+        cur.tool_obfuscation_mode !== savedConfigSnapshot.tool_obfuscation_mode ||
+        cur.stream_resume_enabled !== savedConfigSnapshot.stream_resume_enabled ||
+        cur.client_app_version !== savedConfigSnapshot.client_app_version ||
+        cur.client_cli_version !== savedConfigSnapshot.client_cli_version;
       el("btnResetConfig").disabled = !dirty;
       el("btnSaveConfig").disabled = !dirty || !validTime || !guard.valid;
 
@@ -5729,7 +5844,14 @@
         quota_guard_ttl_seconds: Number.isFinite(Number(cfg.quota_guard_ttl_seconds)) && Number(cfg.quota_guard_ttl_seconds) > 0 ? Number(cfg.quota_guard_ttl_seconds) : 300,
         fallback_mode: cfg.fallback_mode || "off",
         fallback_free_models: typeof cfg.fallback_free_models === "string" ? cfg.fallback_free_models : "hy4.1-flash,kimi-k3.2-flash",
-        fallback_paid_model: typeof cfg.fallback_paid_model === "string" ? cfg.fallback_paid_model : "deepseek-v4.1-flash-sg"
+        fallback_paid_model: typeof cfg.fallback_paid_model === "string" ? cfg.fallback_paid_model : "deepseek-v4.1-flash-sg",
+        fallback_primary_models: typeof cfg.fallback_primary_models === "string" ? cfg.fallback_primary_models : "",
+        first_event_timeout_seconds: Number.isFinite(Number(cfg.first_event_timeout_seconds)) && Number(cfg.first_event_timeout_seconds) >= 0 ? Number(cfg.first_event_timeout_seconds) : 0,
+        title_interception_mode: cfg.title_interception_mode || "off",
+        tool_obfuscation_mode: cfg.tool_obfuscation_mode || "auto",
+        stream_resume_enabled: cfg.stream_resume_enabled === true,
+        client_app_version: typeof cfg.client_app_version === "string" ? cfg.client_app_version : "",
+        client_cli_version: typeof cfg.client_cli_version === "string" ? cfg.client_cli_version : ""
       };
       el("cfgCnPrefix").checked = savedConfigSnapshot.cn_model_prefix;
       el("cfgIntlPrefix").checked = savedConfigSnapshot.intl_model_prefix;
@@ -5743,6 +5865,13 @@
       el("cfgFallbackMode").value = savedConfigSnapshot.fallback_mode;
       el("cfgFallbackFreeModels").value = savedConfigSnapshot.fallback_free_models;
       el("cfgFallbackPaidModel").value = savedConfigSnapshot.fallback_paid_model;
+      el("cfgFallbackPrimaryModels").value = savedConfigSnapshot.fallback_primary_models;
+      el("cfgFirstEventTimeout").value = savedConfigSnapshot.first_event_timeout_seconds;
+      el("cfgTitleInterceptionMode").value = savedConfigSnapshot.title_interception_mode;
+      el("cfgToolObfuscationMode").value = savedConfigSnapshot.tool_obfuscation_mode;
+      el("cfgStreamResumeEnabled").checked = savedConfigSnapshot.stream_resume_enabled;
+      el("cfgClientAppVersion").value = savedConfigSnapshot.client_app_version;
+      el("cfgClientCLIVersion").value = savedConfigSnapshot.client_cli_version;
       renderFallbackPickerUI();
       ensureFallbackCatalog();
       el("prefixWarningBanner").hidden = savedConfigSnapshot.cn_model_prefix || savedConfigSnapshot.intl_model_prefix;

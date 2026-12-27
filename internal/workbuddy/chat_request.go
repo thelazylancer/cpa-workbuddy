@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -33,17 +34,18 @@ type executorRequest struct {
 }
 
 type preparedChat struct {
-	request       hostRequest
-	model         string
-	upstreamModel string
-	toolNames     map[string]string
-	messages      bool
-	body          map[string]json.RawMessage
-	key           chatStrategyKey
-	strategy      chatStrategy
-	tried         chatStrategy
-	translation   *chatTranslation
-	catalog       *CatalogModel
+	request             hostRequest
+	model               string
+	upstreamModel       string
+	toolNames           map[string]string
+	messages            bool
+	body                map[string]json.RawMessage
+	key                 chatStrategyKey
+	strategy            chatStrategy
+	tried               chatStrategy
+	translation         *chatTranslation
+	catalog             *CatalogModel
+	toolObfuscationMode string
 }
 
 const maxChatPayload = 32 << 20
@@ -111,10 +113,29 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 	}
 	if native {
 		prepared, err := prepareMessages(req, stored, chosen, model, headers, body)
+		if err != nil {
+			return preparedChat{}, err
+		}
 		prepared.translation = translation
 		prepared.upstreamModel = model
 		prepared.catalog = capabilities
-		return prepared, err
+		prepared.toolObfuscationMode = s.effectiveToolObfuscationMode()
+		s.applyVersionOverrides(chosen, prepared.request.Headers)
+		if prepared.toolObfuscationMode == ToolObfuscationAlways {
+			if err := prepared.applyStrategy(chatStrategy{unflagMessages: true, obfuscateTools: true}); err != nil {
+				return preparedChat{}, err
+			}
+			if err := prepared.encodeBody(); err != nil {
+				return preparedChat{}, err
+			}
+		} else if err := prepared.applyStrategy(s.compatibility.strategy(prepared.key)); err != nil {
+			return preparedChat{}, err
+		} else if prepared.strategy.unflagMessages || prepared.strategy.obfuscateTools {
+			if err := prepared.encodeBody(); err != nil {
+				return preparedChat{}, err
+			}
+		}
+		return prepared, nil
 	}
 	if nonemptyChatValue(body["thinking"]) {
 		return preparedChat{}, failure("unsupported_feature", "Chat thinking controls must use reasoning effort", 400)
@@ -151,7 +172,7 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 	if messages[0].role != "system" {
 		messages = append([]chatMessage{{fields: map[string]json.RawMessage{"role": json.RawMessage(`"system"`), "content": json.RawMessage(`"` + compatibilityDefaultSystem + `"`)}, role: "system"}}, messages...)
 	}
-	attendChatRequest(headers, req, messages)
+	attendChatRequest(headers, req, body, messages)
 	wireMessages := make([]map[string]json.RawMessage, 0, len(messages))
 	for _, message := range messages {
 		wireMessages = append(wireMessages, message.fields)
@@ -183,6 +204,7 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 		return preparedChat{}, failure("invalid_request", "cannot encode stream options", 400)
 	}
 	setChatHeaders(headers)
+	s.applyVersionOverrides(chosen, headers)
 	headers["Content-Encoding"] = []string{"gzip"}
 	headers["Accept"] = []string{"application/json"}
 	if chosen.id == "workbuddy-ai" {
@@ -195,19 +217,38 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 		}
 	}
 	prepared := preparedChat{
-		request: hostRequest{Method: http.MethodPost, URL: chosen.endpoint + "/v2/chat/completions", Headers: headers, HostCallbackID: req.HostCallbackID},
-		model:   req.Model, upstreamModel: model, toolNames: toolNames, body: body,
-		key:         chatStrategyKey{site: chosen.id, account: req.AuthID, model: model, system: chatSystemKey(body)},
-		translation: translation,
-		catalog:     capabilities,
+		request:             hostRequest{Method: http.MethodPost, URL: chosen.endpoint + "/v2/chat/completions", Headers: headers, HostCallbackID: req.HostCallbackID},
+		model:               req.Model,
+		upstreamModel:       model,
+		toolNames:           toolNames,
+		body:                body,
+		key:                 chatStrategyKey{site: chosen.id, account: req.AuthID, model: model, system: chatSystemKey(body)},
+		translation:         translation,
+		catalog:             capabilities,
+		toolObfuscationMode: s.effectiveToolObfuscationMode(),
 	}
-	if err := prepared.applyStrategy(s.compatibility.strategy(prepared.key)); err != nil {
+	strategy := s.compatibility.strategy(prepared.key)
+	if prepared.toolObfuscationMode == ToolObfuscationAlways {
+		strategy.obfuscateTools = true
+	}
+	if err := prepared.applyStrategy(strategy); err != nil {
 		return preparedChat{}, err
 	}
 	if err := prepared.encodeBody(); err != nil {
 		return preparedChat{}, err
 	}
 	return prepared, nil
+}
+
+func (s *Service) applyVersionOverrides(chosen site, headers map[string][]string) {
+	cfg := s.Config()
+	if strings.TrimSpace(cfg.ClientAppVersion) == "" && strings.TrimSpace(cfg.ClientCLIVersion) == "" {
+		return
+	}
+	av := s.effectiveAppVersion()
+	cv := s.effectiveCLIVersion()
+	headers["User-Agent"] = []string{"WorkBuddy/" + av + " " + chosen.appName + "/" + av + " CLI/" + cv}
+	headers["X-IDE-Version"] = []string{av}
 }
 
 func (s *Service) resolveChatModel(chosen site, rawModel string) (string, bool) {
@@ -439,14 +480,62 @@ func chatHeader(headers map[string][]string, name string) string {
 	return ""
 }
 
-func chatSession(req executorRequest) string {
+var claudeCodeSessionPattern = regexp.MustCompile(`_session_([0-9A-Fa-f-]{36})$`)
+
+func extractClaudeCodeSessionID(userID string) string {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return ""
+	}
+	if match := claudeCodeSessionPattern.FindStringSubmatch(userID); match != nil {
+		return match[1]
+	}
+	var obj struct {
+		SessionID string `json:"session_id"`
+	}
+	if json.Unmarshal([]byte(userID), &obj) == nil {
+		return strings.TrimSpace(obj.SessionID)
+	}
+	return ""
+}
+
+func chatSession(req executorRequest, body map[string]json.RawMessage) string {
 	// These are the pinned CPA executor metadata keys, not auth metadata or LCP routing affinity.
 	for _, key := range []string{"canonical_session_id", "execution_session_id", "derived_session_id"} {
 		if value, ok := req.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
 			return boundedChatID(value)
 		}
 	}
-	return boundedChatID(chatHeader(req.Headers, "x-magpie-workbuddy-session"))
+	for _, hdr := range []string{
+		"x-magpie-workbuddy-session",
+		"x-opencode-session",
+		"x-opencode-session-id",
+		"x-session-affinity",
+		"x-session-id",
+		"session_id",
+		"conversation-id",
+		"conversation_id",
+	} {
+		if value := chatHeader(req.Headers, hdr); value != "" {
+			return boundedChatID(value)
+		}
+	}
+	if body != nil {
+		if conv := compatibilityString(body["conversation_id"]); strings.TrimSpace(conv) != "" {
+			return boundedChatID(conv)
+		}
+		if meta := decodeJSONObject(body["metadata"]); meta != nil {
+			if sid := compatibilityString(meta["session_id"]); strings.TrimSpace(sid) != "" {
+				return boundedChatID(sid)
+			}
+			if uid := compatibilityString(meta["user_id"]); uid != "" {
+				if sid := extractClaudeCodeSessionID(uid); sid != "" {
+					return boundedChatID(sid)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func boundedChatID(value string) string {
@@ -477,16 +566,36 @@ func (message chatMessage) identityParts(prefix ...string) []string {
 	return prefix
 }
 
-func attendChatRequest(headers map[string][]string, req executorRequest, messages []chatMessage) {
+func attendChatRequest(headers map[string][]string, req executorRequest, body map[string]json.RawMessage, messages []chatMessage) {
 	var conversation []string
-	if session := chatSession(req); session != "" {
+	if session := chatSession(req, body); session != "" {
 		conversation = []string{"session:", session}
 	} else {
+		var sysParts []string
+		if body != nil {
+			if topSys := strings.TrimSpace(compatibilityContentText(body["system"])); topSys != "" && topSys != compatibilityDefaultSystem {
+				sysParts = append(sysParts, topSys)
+			}
+		}
 		for _, message := range messages {
+			if message.role == "system" || message.role == "developer" {
+				joined := strings.TrimSpace(strings.Join(message.text, "\n"))
+				if joined != "" && joined != compatibilityDefaultSystem {
+					sysParts = append(sysParts, joined)
+				}
+				continue
+			}
 			if message.role == "user" && len(message.text)+len(message.images) > 0 {
-				conversation = message.identityParts("first:")
+				if len(sysParts) > 0 {
+					conversation = append(conversation, "sys:")
+					conversation = append(conversation, sysParts...)
+					conversation = append(conversation, "|")
+				}
+				conversation = append(conversation, message.identityParts("first:")...)
 				break
 			}
+			// Stop accumulating system messages once the conversation begins.
+			sysParts = nil
 		}
 	}
 	conversationID := ""

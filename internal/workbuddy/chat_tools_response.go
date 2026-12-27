@@ -149,10 +149,7 @@ func (choice *chatChoice) aggregatedTools(names map[string]string) []map[string]
 	calls := make([]map[string]any, 0, len(indexes))
 	for _, index := range indexes {
 		call := choice.tools[index]
-		name := call.name.String()
-		if original, exists := names[name]; exists {
-			name = original
-		}
+		name := resolveRestoredToolName(call.name.String(), names)
 		calls = append(calls, map[string]any{"id": call.id, "type": "function", "function": map[string]string{"name": name, "arguments": call.arguments.String()}})
 	}
 	return calls
@@ -198,10 +195,7 @@ func (choice *chatChoice) finishToolNames(delta map[string]json.RawMessage, name
 		if raw := call["function"]; chatHasJSONValue(raw) && json.Unmarshal(raw, &function) != nil {
 			return malformed()
 		}
-		name := choice.tools[index].name.String()
-		if original, exists := names[name]; exists {
-			name = original
-		}
+		name := resolveRestoredToolName(choice.tools[index].name.String(), names)
 		encoded, err := json.Marshal(name)
 		if err != nil {
 			return malformed()

@@ -110,3 +110,35 @@ func TestQuotaGuardEnterpriseUnlimitedAllowed(t *testing.T) {
 		t.Fatalf("empty personal account error=%v", detail)
 	}
 }
+
+func TestQuotaGuardOptimisticLocalDeductionAndExhaustion(t *testing.T) {
+	s := New()
+	defer s.Close()
+	if err := s.UpdateConfig(PluginConfig{
+		CNModelPrefix: true, IntlModelPrefix: true, SmartModelAggregation: true, ExcludeAutoModels: true,
+		AutoCheckinEnabled: true, AutoCheckinTime: "09:00",
+		MinCreditThreshold: 5, QuotaGuardTTLSeconds: 300,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	key := "workbuddy-optimistic"
+	s.cacheQuota(key, QuotaSnapshot{Scope: "personal", Total: 20, Used: 12, Remaining: 8, FetchedAt: time.Now()})
+	s.deductCachedCredits(key, 4)
+	if got := s.cachedBilling(key).Quota.Remaining; got != 4 {
+		t.Fatalf("expected optimistic remaining 4, got %v", got)
+	}
+	err := s.enforceCreditGuard(context.Background(), executorRequest{AuthID: key}, nil, preparedChat{
+		upstreamModel: "paid-model", catalog: &CatalogModel{ID: "paid-model"},
+	})
+	if detail, ok := errors.AsType[*Error](err); !ok || detail.Code != quotaGuardErrorCode {
+		t.Fatalf("expected optimistic deduction to trip credit guard, got: %v", err)
+	}
+
+	// Exhaustion marker immediately zeroes remaining balance.
+	key2 := "workbuddy-exhaust"
+	s.cacheQuota(key2, QuotaSnapshot{Scope: "personal", Total: 20, Used: 0, Remaining: 20, FetchedAt: time.Now()})
+	s.markCachedCreditsExhausted(key2)
+	if got := s.cachedBilling(key2).Quota.Remaining; got != 0 {
+		t.Fatalf("expected exhausted remaining 0, got %v", got)
+	}
+}

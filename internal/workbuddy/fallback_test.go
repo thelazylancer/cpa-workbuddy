@@ -35,12 +35,12 @@ func makeFallbackTestService(t *testing.T, mode string, minCredits float64, rema
 		Type:           provider,
 		CredentialType: "browser",
 		Version:        credentialVersion,
-		Site:         "workbuddy-ai",
-		Domain:       "www.workbuddy.ai",
-		UID:          "uid-test-fb",
-		AccessToken:  "tok-test-fb",
-		RefreshToken: "ref-test-fb",
-		ExpiresAt:    time.Now().Add(24 * time.Hour).UTC(),
+		Site:           "workbuddy-ai",
+		Domain:         "www.workbuddy.ai",
+		UID:            "uid-test-fb",
+		AccessToken:    "tok-test-fb",
+		RefreshToken:   "ref-test-fb",
+		ExpiresAt:      time.Now().Add(24 * time.Hour).UTC(),
 	}
 	authID, _, err := credentialIdentity(cred)
 	if err != nil {
@@ -355,4 +355,84 @@ func TestFallbackCNWithoutCreditsFallsBackToHYAndSkipsPaidKimi(t *testing.T) {
 	if len(*attempted) != 1 || (*attempted)[0] != "hy4.1-flash" {
 		t.Fatalf("expected CN to skip paid deepseek & paid kimi and go straight to free hy4.1-flash, got: %v", *attempted)
 	}
+}
+
+func TestFallback14003AndSmart14018AdvanceToFree(t *testing.T) {
+	// 14003 capacity saturation must advance fallback chain.
+	s, authID, storage := makeFallbackTestService(t, FallbackModeSmart, 10, 350)
+	call, attempted := makeMockChatCall(t,
+		map[string]int{"deepseek-v4.1-flash": 429, "deepseek-v4.1-flash-sg": 200},
+		map[string]string{"deepseek-v4.1-flash": `{"code":14003,"msg":"saturated"}`},
+	)
+	respAny, err := s.execute(context.Background(), "executor.execute", makeTestExecReq(authID, storage), call)
+	if err != nil {
+		t.Fatalf("expected 14003 to advance to -sg, got err: %v", err)
+	}
+	resp := respAny.(ExecutorResponse)
+	if got := resp.Headers["X-Resolved-Model"]; len(got) != 1 || got[0] != "deepseek-v4.1-flash-sg" {
+		t.Fatalf("expected X-Resolved-Model deepseek-v4.1-flash-sg, got %v", got)
+	}
+	if len(*attempted) != 2 || (*attempted)[0] != "deepseek-v4.1-flash" || (*attempted)[1] != "deepseek-v4.1-flash-sg" {
+		t.Fatalf("unexpected 14003 attempt order: %v", *attempted)
+	}
+
+	// Smart mode 14018 on paid -sg must advance to free hy4.1-flash instead of aborting as CredentialScoped!
+	s2, authID2, storage2 := makeFallbackTestService(t, FallbackModeSmart, 10, 350)
+	call2, attempted2 := makeMockChatCall(t,
+		map[string]int{"deepseek-v4.1-flash": 429, "deepseek-v4.1-flash-sg": 400, "hy4.1-flash": 200},
+		map[string]string{
+			"deepseek-v4.1-flash":    `{"code":14003,"msg":"saturated"}`,
+			"deepseek-v4.1-flash-sg": `{"code":14018,"msg":"credits exhausted"}`,
+		},
+	)
+	respAny2, err := s2.execute(context.Background(), "executor.execute", makeTestExecReq(authID2, storage2), call2)
+	if err != nil {
+		t.Fatalf("expected smart mode 14018 on paid candidate to fall through to free hy4.1-flash, got: %v", err)
+	}
+	if got := respAny2.(ExecutorResponse).Headers["X-Resolved-Model"]; len(got) != 1 || got[0] != "hy4.1-flash" {
+		t.Fatalf("expected X-Resolved-Model hy4.1-flash, got %v", got)
+	}
+	if len(*attempted2) != 3 || (*attempted2)[2] != "hy4.1-flash" {
+		t.Fatalf("unexpected smart 14018 attempt order: %v", *attempted2)
+	}
+	// Cached credits should now be zeroed by 14018!
+	if cached := s2.cachedBilling(authID2); cached.Quota == nil || cached.Quota.Remaining != 0 {
+		t.Fatalf("expected 14018 to zero cached remaining credits, got %+v", cached.Quota)
+	}
+}
+
+func TestFallbackPrimaryWildcardAndStreamingPrebufferAdvance(t *testing.T) {
+	s, authID, storage := makeFallbackTestService(t, FallbackModeNovice, 10, 350)
+	cfg := s.Config()
+	cfg.FallbackPrimaryModels = "*"
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Request hy4.1-flash (not deepseek-v4.1-flash); wildcard matches it, first returns 200 + SSE error 6004!
+	call, attempted := makeMockChatCall(t,
+		map[string]int{"hy4.1-flash": 200, "kimi-k3.2-flash": 200},
+		map[string]string{
+			"hy4.1-flash": "event: error\ndata: {\"code\":6004,\"msg\":\"limit\"}\n\n",
+		},
+	)
+	req := executorRequest{
+		AuthID: authID, AuthProvider: provider, Model: "hy4.1-flash",
+		Format: "openai", SourceFormat: "openai", Stream: true, StreamID: "down-fb",
+		Payload:        []byte(`{"model":"hy4.1-flash","messages":[{"role":"user","content":"hi"}]}`),
+		StorageJSON:    storage,
+		HostCallbackID: "cb-fb-stream",
+	}
+	raw, _ := json.Marshal(req)
+	respAny, err := s.execute(context.Background(), "executor.execute_stream", raw, call)
+	if err != nil {
+		t.Fatalf("expected streaming fallback on 200+SSE error to succeed, got: %v", err)
+	}
+	resp := respAny.(executorStreamResponse)
+	if got := resp.Headers["X-Resolved-Model"]; len(got) != 1 || got[0] != "kimi-k3.2-flash" {
+		t.Fatalf("expected X-Resolved-Model kimi-k3.2-flash, got %v", got)
+	}
+	if len(*attempted) != 2 || (*attempted)[0] != "hy4.1-flash" || (*attempted)[1] != "kimi-k3.2-flash" {
+		t.Fatalf("unexpected streaming fallback attempt order: %v", *attempted)
+	}
+	s.Close()
 }

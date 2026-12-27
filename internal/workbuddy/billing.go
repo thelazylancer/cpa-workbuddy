@@ -3,13 +3,16 @@ package workbuddy
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -268,6 +271,61 @@ func (s *Service) cacheQuota(key string, snap QuotaSnapshot) {
 	cur := s.billingCache[key]
 	snapCopy := snap
 	cur.Quota = &snapCopy
+	s.billingCache[key] = cur
+}
+
+// deductCachedCredits applies an optimistic local credit deduction to the
+// cached quota snapshot so bursty concurrent paid requests within the TTL
+// window trip min_credit_threshold before exhausting the account.
+func (s *Service) deductCachedCredits(key string, amount float64) {
+	key = strings.TrimSpace(key)
+	if key == "" || amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
+		return
+	}
+	s.billingMu.Lock()
+	defer s.billingMu.Unlock()
+	if s.billingCache == nil {
+		return
+	}
+	cur, ok := s.billingCache[key]
+	if !ok || cur.Quota == nil {
+		return
+	}
+	if cur.Quota.Scope == "enterprise" && cur.Quota.Total <= 0 {
+		return
+	}
+	q := *cur.Quota
+	q.Used += amount
+	q.Remaining = max(0, q.Remaining-amount)
+	cur.Quota = &q
+	s.billingCache[key] = cur
+}
+
+// markCachedCreditsExhausted immediately zeroes the cached remaining balance
+// when upstream reports 14018 (credit_package_exhausted), preventing further
+// paid requests against the account until the snapshot expires or refreshes.
+func (s *Service) markCachedCreditsExhausted(key string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	s.billingMu.Lock()
+	defer s.billingMu.Unlock()
+	if s.billingCache == nil {
+		s.billingCache = make(map[string]AccountBillingSnapshot)
+	}
+	cur := s.billingCache[key]
+	if cur.Quota != nil {
+		q := *cur.Quota
+		q.Remaining = 0
+		q.FetchedAt = time.Now().UTC()
+		cur.Quota = &q
+	} else {
+		cur.Quota = &QuotaSnapshot{
+			Remaining: 0,
+			FetchedAt: time.Now().UTC(),
+		}
+	}
 	s.billingCache[key] = cur
 }
 
@@ -939,7 +997,7 @@ func (s *Service) executeCheckin(ctx context.Context, callbackID string, call fu
 
 		transient := apiErr.status >= 500 || apiErr.code == 10000
 		if transient && attempt+1 < maxAttempts {
-			if sleepCtx(ctx, 250*time.Millisecond) != nil {
+			if sleepCtx(ctx, checkinRetryDelay(attempt)) != nil {
 				res.Outcome = "failed"
 				res.Message = "签到请求已取消"
 				res.PerformedAt = time.Now().UTC()
@@ -1242,4 +1300,19 @@ func nonEmptyOr(val, fallback string) string {
 		return val
 	}
 	return fallback
+}
+
+func checkinRetryDelay(attempt int) time.Duration {
+	base := 2 * time.Second
+	if testing.Testing() {
+		base = 10 * time.Millisecond
+	}
+	delay := base << min(max(attempt, 0), 3)
+	maxJitter := int64(base / 2)
+	if maxJitter > 0 {
+		if n, err := rand.Int(rand.Reader, big.NewInt(maxJitter+1)); err == nil {
+			delay += time.Duration(n.Int64())
+		}
+	}
+	return delay
 }

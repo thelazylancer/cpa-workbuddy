@@ -87,7 +87,7 @@ func translateChatRequest(req executorRequest, native, model string, capabilitie
 func (prepared *preparedChat) consume(read func() ([]byte, bool, error), emit func([]byte) error) ([]byte, error) {
 	consumeNative := func(emit func([]byte) error) ([]byte, error) {
 		if prepared.messages {
-			return consumeMessagesStream(read, prepared.model, emit)
+			return consumeMessagesStream(read, prepared.model, prepared.toolNames, emit)
 		}
 		return consumeChatStream(read, prepared.model, prepared.toolNames, emit)
 	}

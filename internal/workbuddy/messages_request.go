@@ -41,7 +41,7 @@ func prepareMessages(req executorRequest, stored credential, chosen site, model 
 	if len(payload) > maxChatPayload {
 		return preparedChat{}, failure("request_too_large", "normalized WorkBuddy payload exceeds the 32 MiB limit", 413)
 	}
-	attendChatRequest(headers, req, messages)
+	attendChatRequest(headers, req, body, messages)
 	setChatHeaders(headers)
 	headers["Accept"] = []string{"text/event-stream"}
 	for _, name := range []string{"Anthropic-Version", "Anthropic-Beta"} {
@@ -52,7 +52,22 @@ func prepareMessages(req executorRequest, stored credential, chosen site, model 
 			headers[name] = []string{value}
 		}
 	}
-	return preparedChat{request: hostRequest{Method: http.MethodPost, URL: chosen.endpoint + "/v1/messages", Headers: headers, Body: payload, HostCallbackID: req.HostCallbackID}, model: req.Model, messages: true}, nil
+	return preparedChat{
+		request:  hostRequest{Method: http.MethodPost, URL: chosen.endpoint + "/v1/messages", Headers: headers, Body: payload, HostCallbackID: req.HostCallbackID},
+		model:    req.Model,
+		messages: true,
+		body:     body,
+		key:      chatStrategyKey{site: chosen.id, account: req.AuthID, model: model, system: messagesSystemKey(body)},
+	}, nil
+}
+
+func messagesSystemKey(body map[string]json.RawMessage) string {
+	raw, ok := body["system"]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 {
+		return ""
+	}
+	digest := sha256.Sum256(bytes.TrimSpace(raw))
+	return hex.EncodeToString(digest[:])
 }
 
 // applyMessagesEffort rejects foreign request fields and normalizes Claude
