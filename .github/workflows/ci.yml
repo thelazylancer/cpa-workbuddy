@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Vet
+        run: go vet . ./cmd/cpa-workbuddy ./internal/...
+      - name: Test
+        run: |
+          go test -count=1 . ./internal/...
+          go test -race -count=1 ./internal/plugin
+          go test -race -count=1 ./internal/workbuddy -skip TestNativeMessagesResponseStreamsBeyondAggregateBodyLimit
+      - name: Build c-shared plugin
+        env:
+          CGO_ENABLED: "1"
+        run: go build -buildvcs=false -trimpath -buildmode=c-shared -o /tmp/cpa-workbuddy.so ./cmd/cpa-workbuddy

@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Run tests
+        run: |
+          go vet . ./cmd/cpa-workbuddy ./internal/...
+          go test -count=1 . ./internal/...
+          go test -race -count=1 ./internal/plugin
+          go test -race -count=1 ./internal/workbuddy -skip TestNativeMessagesResponseStreamsBeyondAggregateBodyLimit
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: so
+            runner: ubuntu-latest
+          - goos: linux
+            goarch: arm64
+            ext: so
+            runner: ubuntu-24.04-arm
+          - goos: darwin
+            goarch: amd64
+            ext: dylib
+            runner: macos-15-intel
+          - goos: darwin
+            goarch: arm64
+            ext: dylib
+            runner: macos-15
+          - goos: windows
+            goarch: amd64
+            ext: dll
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Build c-shared plugin
+        shell: bash
+        env:
+          CGO_ENABLED: "1"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="$(tr -d '\r\n ' < VERSION)"; fi
+          mkdir -p dist
+          go build -buildvcs=false -trimpath -buildmode=c-shared \
+            -ldflags "-s -w" \
+            -o "dist/cpa-workbuddy.${{ matrix.ext }}" ./cmd/cpa-workbuddy
+          rm -f dist/cpa-workbuddy.h
+          ARCHIVE="cpa-workbuddy_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            pwsh -Command "Compress-Archive -Path dist/cpa-workbuddy.dll,LICENSE,NOTICE.md,README.md -DestinationPath dist/${ARCHIVE}"
+          else
+            zip -j "dist/${ARCHIVE}" "dist/cpa-workbuddy.${{ matrix.ext }}" LICENSE NOTICE.md README.md
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpa-workbuddy-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*.zip
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: release-files
+        run: sha256sum *.zip > checksums.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-files/*.zip
+            release-files/checksums.txt
