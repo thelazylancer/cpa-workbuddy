@@ -77,6 +77,7 @@ func prebufferFirstEvent(ctx context.Context, lease *chatLease, timeout time.Dur
 		decoder    eventStreamDecoder
 		found      bool
 		streamErr  *Error
+		filterDet  contentFilterDetector
 	)
 
 	process := func(event streamEvent) (bool, error) {
@@ -96,12 +97,33 @@ func prebufferFirstEvent(ctx context.Context, lease *chatLease, timeout time.Dur
 			streamErr = classifyStreamErrorPayload(event.data)
 			return true, streamErr
 		}
-		if isEffectiveSSEEvent(event.data, messages, &streamErr) {
-			found = true
-			return true, nil
-		}
-		if streamErr != nil {
-			return true, streamErr
+		parts := splitSSEJSONObjects(event.data)
+		for _, part := range parts {
+			if !messages {
+				var chunk map[string]json.RawMessage
+				trimmed := bytes.TrimSpace(part)
+				if len(trimmed) > 0 && trimmed[0] == '{' && json.Unmarshal(trimmed, &chunk) == nil && chunk != nil {
+					filterDet.feedChunk(chunk)
+					if filterDet.retrySafe() {
+						streamErr = failure("content_filter_refusal", "WorkBuddy returned a pure content-filter refusal", http.StatusBadGateway)
+						return true, streamErr
+					}
+					if filterDet.shouldHoldPrefix() {
+						if eventCount > maxPrebufferEvents {
+							found = true
+							return true, nil
+						}
+						continue
+					}
+				}
+			}
+			if isEffectiveSSEEvent(part, messages, &streamErr) {
+				found = true
+				return true, nil
+			}
+			if streamErr != nil {
+				return true, streamErr
+			}
 		}
 		if eventCount > maxPrebufferEvents {
 			streamErr = failure("upstream_stream_malformed", "WorkBuddy stream prelude exceeded event limit", http.StatusBadGateway)

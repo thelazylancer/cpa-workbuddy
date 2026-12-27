@@ -258,6 +258,9 @@ func TestChatRecoveryRemembersOnlyAcceptedCorrections(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := workbuddy.New()
 			defer s.Close()
+			if err := s.Reconfigure([]byte("cn_backup_origin_enabled: false\n")); err != nil {
+				t.Fatal(err)
+			}
 			auth := parsedIdentity(t, "workbuddy", "")
 			req := recoveryInput(auth, "wb/common", recoveryOriginal)
 			failed := newChatRecoveryHost(t, tc.script...)
@@ -304,6 +307,9 @@ func TestChatRecoverySystemPolicyIsolation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := workbuddy.New()
 			defer s.Close()
+			if err := s.Reconfigure([]byte("cn_backup_origin_enabled: false\n")); err != nil {
+				t.Fatal(err)
+			}
 			auth := parsedIdentity(t, "workbuddy", "")
 			trained := newChatRecoveryHost(t, tc.script...)
 			if err := trained.execute(s, recoveryInput(auth, "wb/common", recoveryOriginal), tc.want...); err != nil {
@@ -401,6 +407,9 @@ func TestChatRecoveryDoesNotReplayHostRetryStatusesOrUnchangedShapes(t *testing.
 		t.Run(tc.name, func(t *testing.T) {
 			s := workbuddy.New()
 			defer s.Close()
+			if err := s.Reconfigure([]byte("cn_backup_origin_enabled: false\n")); err != nil {
+				t.Fatal(err)
+			}
 			h := newChatRecoveryHost(t, tc.code)
 			err := h.execute(s, recoveryInput(parsedIdentity(t, "workbuddy", ""), "wb/common", tc.messages), tc.messages)
 			if err == nil {

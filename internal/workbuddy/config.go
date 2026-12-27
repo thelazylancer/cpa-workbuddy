@@ -38,31 +38,41 @@ const (
 	MinFirstEventTimeoutSeconds      = 5
 	MaxFirstEventTimeoutSeconds      = 600
 	DefaultFallbackFirstEventTimeout = 45 * time.Second
+	CNOutboundProfileDesktop         = "desktop"
+	CNOutboundProfileLinuxCLI        = "linux_cli"
 )
 const ConfigPathEnv = "CPA_WORKBUDDY_CONFIG_PATH"
 
 // PluginConfig holds plugin-level runtime settings configured under
 // plugins.configs.cpa-workbuddy or the embedded control panel.
 type PluginConfig struct {
-	CNModelPrefix            bool    `json:"cn_model_prefix" yaml:"cn_model_prefix"`
-	IntlModelPrefix          bool    `json:"intl_model_prefix" yaml:"intl_model_prefix"`
-	SmartModelAggregation    bool    `json:"smart_model_aggregation" yaml:"smart_model_aggregation"`
-	BlockPaidAfterFree       bool    `json:"block_paid_after_free" yaml:"block_paid_after_free"`
-	ExcludeAutoModels        bool    `json:"exclude_auto_models" yaml:"exclude_auto_models"`
-	AutoCheckinEnabled       bool    `json:"auto_checkin_enabled" yaml:"auto_checkin_enabled"`
-	AutoCheckinTime          string  `json:"auto_checkin_time" yaml:"auto_checkin_time"`
-	MinCreditThreshold       float64 `json:"min_credit_threshold" yaml:"min_credit_threshold"`
-	QuotaGuardTTLSeconds     int     `json:"quota_guard_ttl_seconds" yaml:"quota_guard_ttl_seconds"`
-	FallbackMode             string  `json:"fallback_mode" yaml:"fallback_mode"`
-	FallbackFreeModels       string  `json:"fallback_free_models" yaml:"fallback_free_models"`
-	FallbackPaidModel        string  `json:"fallback_paid_model" yaml:"fallback_paid_model"`
-	FallbackPrimaryModels    string  `json:"fallback_primary_models,omitempty" yaml:"fallback_primary_models"`
-	FirstEventTimeoutSeconds int     `json:"first_event_timeout_seconds,omitempty" yaml:"first_event_timeout_seconds"`
-	TitleInterceptionMode    string  `json:"title_interception_mode,omitempty" yaml:"title_interception_mode"`
-	ToolObfuscationMode      string  `json:"tool_obfuscation_mode,omitempty" yaml:"tool_obfuscation_mode"`
-	StreamResumeEnabled      bool    `json:"stream_resume_enabled,omitempty" yaml:"stream_resume_enabled"`
-	ClientAppVersion         string  `json:"client_app_version,omitempty" yaml:"client_app_version"`
-	ClientCLIVersion         string  `json:"client_cli_version,omitempty" yaml:"client_cli_version"`
+	CNModelPrefix             bool    `json:"cn_model_prefix" yaml:"cn_model_prefix"`
+	IntlModelPrefix           bool    `json:"intl_model_prefix" yaml:"intl_model_prefix"`
+	SmartModelAggregation     bool    `json:"smart_model_aggregation" yaml:"smart_model_aggregation"`
+	BlockPaidAfterFree        bool    `json:"block_paid_after_free" yaml:"block_paid_after_free"`
+	ExcludeAutoModels         bool    `json:"exclude_auto_models" yaml:"exclude_auto_models"`
+	AutoCheckinEnabled        bool    `json:"auto_checkin_enabled" yaml:"auto_checkin_enabled"`
+	AutoCheckinTime           string  `json:"auto_checkin_time" yaml:"auto_checkin_time"`
+	MinCreditThreshold        float64 `json:"min_credit_threshold" yaml:"min_credit_threshold"`
+	QuotaGuardTTLSeconds      int     `json:"quota_guard_ttl_seconds" yaml:"quota_guard_ttl_seconds"`
+	FallbackMode              string  `json:"fallback_mode" yaml:"fallback_mode"`
+	FallbackFreeModels        string  `json:"fallback_free_models" yaml:"fallback_free_models"`
+	FallbackPaidModel         string  `json:"fallback_paid_model" yaml:"fallback_paid_model"`
+	FallbackPrimaryModels     string  `json:"fallback_primary_models,omitempty" yaml:"fallback_primary_models"`
+	FirstEventTimeoutSeconds  int     `json:"first_event_timeout_seconds,omitempty" yaml:"first_event_timeout_seconds"`
+	TitleInterceptionMode     string  `json:"title_interception_mode,omitempty" yaml:"title_interception_mode"`
+	ToolObfuscationMode       string  `json:"tool_obfuscation_mode,omitempty" yaml:"tool_obfuscation_mode"`
+	StreamResumeEnabled       bool    `json:"stream_resume_enabled,omitempty" yaml:"stream_resume_enabled"`
+	ClientAppVersion          string  `json:"client_app_version,omitempty" yaml:"client_app_version"`
+	ClientCLIVersion          string  `json:"client_cli_version,omitempty" yaml:"client_cli_version"`
+	CNOutboundProfile         string  `json:"cn_outbound_profile,omitempty" yaml:"cn_outbound_profile"`
+	DeviceToken               string  `json:"device_token,omitempty" yaml:"device_token"`
+	DeviceTokenPath           string  `json:"device_token_path,omitempty" yaml:"device_token_path"`
+	DeviceTokenIntl           bool    `json:"device_token_intl,omitempty" yaml:"device_token_intl"`
+	CNBackupOriginEnabled     bool    `json:"cn_backup_origin_enabled" yaml:"cn_backup_origin_enabled"`
+	PromptCacheKeyEnabled     bool    `json:"prompt_cache_key_enabled" yaml:"prompt_cache_key_enabled"`
+	StreamToolRecoveryEnabled bool    `json:"stream_tool_recovery_enabled" yaml:"stream_tool_recovery_enabled"`
+	GrowthTasksEnabled        bool    `json:"growth_tasks_enabled,omitempty" yaml:"growth_tasks_enabled"`
 }
 
 // ConfigField describes a plugin configuration field exposed in plugin.register metadata.
@@ -77,18 +87,21 @@ type ConfigField struct {
 // DefaultPluginConfig returns the default WorkBuddy plugin configuration.
 func DefaultPluginConfig() PluginConfig {
 	return PluginConfig{
-		CNModelPrefix:         true,
-		IntlModelPrefix:       true,
-		SmartModelAggregation: true,
-		BlockPaidAfterFree:    false,
-		ExcludeAutoModels:     true,
-		AutoCheckinEnabled:    true,
-		AutoCheckinTime:       DefaultAutoCheckinTime,
-		MinCreditThreshold:    0,
-		QuotaGuardTTLSeconds:  DefaultQuotaGuardTTLSeconds,
-		FallbackMode:          FallbackModeOff,
-		FallbackFreeModels:    DefaultFallbackFreeModels,
-		FallbackPaidModel:     DefaultFallbackPaidModel,
+		CNModelPrefix:             true,
+		IntlModelPrefix:           true,
+		SmartModelAggregation:     true,
+		BlockPaidAfterFree:        false,
+		ExcludeAutoModels:         true,
+		AutoCheckinEnabled:        true,
+		AutoCheckinTime:           DefaultAutoCheckinTime,
+		MinCreditThreshold:        0,
+		QuotaGuardTTLSeconds:      DefaultQuotaGuardTTLSeconds,
+		FallbackMode:              FallbackModeOff,
+		FallbackFreeModels:        DefaultFallbackFreeModels,
+		FallbackPaidModel:         DefaultFallbackPaidModel,
+		CNBackupOriginEnabled:     true,
+		PromptCacheKeyEnabled:     true,
+		StreamToolRecoveryEnabled: true,
 	}
 }
 
@@ -212,6 +225,55 @@ func ConfigFields() []ConfigField {
 			Default:     "",
 			Description: "Optional override for WorkBuddy CLI version sent in User-Agent (empty uses built-in default)",
 		},
+		{
+			Name:        "cn_outbound_profile",
+			Type:        "string",
+			Default:     CNOutboundProfileLinuxCLI,
+			EnumValues:  []string{CNOutboundProfileLinuxCLI, CNOutboundProfileDesktop},
+			Description: "CN chat outbound identity: linux_cli (default, CLI/2.191.3, exempt from TuringShieldSDK X-Device-Token) or desktop (WorkBuddy 5.13.x)",
+		},
+		{
+			Name:        "device_token",
+			Type:        "string",
+			Default:     "",
+			Description: "Optional static v3:... X-Device-Token (up to 4096 visible ASCII bytes) sent on desktop chat, login, refresh, and billing requests",
+		},
+		{
+			Name:        "device_token_path",
+			Type:        "string",
+			Default:     "",
+			Description: "Optional file path or per-UID directory (<dir>/<uid>.txt or .token) hot-read every 5s for X-Device-Token",
+		},
+		{
+			Name:        "device_token_intl",
+			Type:        "boolean",
+			Default:     false,
+			Description: "Send X-Device-Token on international WorkBuddy AI requests too (default false to avoid linking multiple international accounts)",
+		},
+		{
+			Name:        "cn_backup_origin_enabled",
+			Type:        "boolean",
+			Default:     true,
+			Description: "Enable CN origin failover (copilot.tencent.com -> www.workbuddy.cn -> wb.tencentbuddy.com) on 408/502/503/504",
+		},
+		{
+			Name:        "prompt_cache_key_enabled",
+			Type:        "boolean",
+			Default:     true,
+			Description: "Inject deterministic prompt_cache_key on /v2/chat/completions when omitted to maximize prefix cache hits",
+		},
+		{
+			Name:        "stream_tool_recovery_enabled",
+			Type:        "boolean",
+			Default:     true,
+			Description: "Recover leaked DSML and Hy4 tool-call / thinking markup into structured tool_calls and reasoning_content",
+		},
+		{
+			Name:        "growth_tasks_enabled",
+			Type:        "boolean",
+			Default:     false,
+			Description: "Opt-in personal-account Growth Center claims after check-in (enterprise accounts excluded; halts on 11140)",
+		},
 	}
 }
 
@@ -279,6 +341,21 @@ func normalizeConfig(cfg PluginConfig) (PluginConfig, error) {
 	if cfg.ClientCLIVersion != "" && (!safeValue(cfg.ClientCLIVersion) || len(cfg.ClientCLIVersion) > 32) {
 		return PluginConfig{}, failure("invalid_config", "client_cli_version must be a safe header value up to 32 bytes", 400)
 	}
+	cnProfile := strings.ToLower(strings.TrimSpace(cfg.CNOutboundProfile))
+	switch cnProfile {
+	case "", CNOutboundProfileDesktop, CNOutboundProfileLinuxCLI:
+		cfg.CNOutboundProfile = cnProfile
+	default:
+		return PluginConfig{}, failure("invalid_config", "cn_outbound_profile must be desktop or linux_cli", 400)
+	}
+	cfg.DeviceToken = strings.TrimSpace(cfg.DeviceToken)
+	if cfg.DeviceToken != "" && !validDeviceToken(cfg.DeviceToken) {
+		return PluginConfig{}, failure("invalid_config", "device_token must be visible ASCII up to 4096 bytes", 400)
+	}
+	cfg.DeviceTokenPath = strings.TrimSpace(cfg.DeviceTokenPath)
+	if cfg.DeviceTokenPath != "" && (!safeValue(cfg.DeviceTokenPath) || len(cfg.DeviceTokenPath) > 512) {
+		return PluginConfig{}, failure("invalid_config", "device_token_path must be a safe path up to 512 bytes", 400)
+	}
 	return cfg, nil
 }
 
@@ -287,6 +364,13 @@ func (s *Service) Config() PluginConfig {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
 	return s.cfg
+}
+
+func (s *Service) effectiveCNOutboundProfile() string {
+	if s.Config().CNOutboundProfile == CNOutboundProfileDesktop {
+		return CNOutboundProfileDesktop
+	}
+	return CNOutboundProfileLinuxCLI
 }
 
 // DefaultConfigPath returns the standalone JSON config file path.

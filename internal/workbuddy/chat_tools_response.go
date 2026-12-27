@@ -13,19 +13,19 @@ type chatToolCall struct {
 	arguments strings.Builder
 }
 
-func (choice *chatChoice) addToolDeltas(raw json.RawMessage, names map[string]string, aggregate bool, size *int) (json.RawMessage, error) {
+func (choice *chatChoice) addToolDeltas(raw json.RawMessage, names map[string]string, aggregate bool, size *int) (json.RawMessage, bool, error) {
 	malformed := func() error {
 		return failure("upstream_stream_malformed", "WorkBuddy returned invalid tool call fragments", 502)
 	}
 	var deltas []map[string]json.RawMessage
 	if json.Unmarshal(raw, &deltas) != nil {
-		return nil, malformed()
+		return nil, false, malformed()
 	}
 	if len(deltas) == 0 {
-		return raw, nil
+		return raw, false, nil
 	}
 	if choice.finished {
-		return nil, malformed()
+		return nil, false, malformed()
 	}
 	if choice.tools == nil {
 		choice.tools = make(map[int]*chatToolCall)
@@ -35,11 +35,12 @@ func (choice *chatChoice) addToolDeltas(raw json.RawMessage, names map[string]st
 	for _, delta := range deltas {
 		var index int
 		if value, exists := delta["index"]; !exists || !chatHasJSONValue(value) || json.Unmarshal(value, &index) != nil || index < 0 || seen[index] {
-			return nil, malformed()
+			return nil, false, malformed()
 		}
 		seen[index] = true
 		call := choice.tools[index]
-		if call == nil {
+		isNew := call == nil
+		if isNew {
 			call = &chatToolCall{}
 			choice.tools[index] = call
 			*size += 128
@@ -54,13 +55,18 @@ func (choice *chatChoice) addToolDeltas(raw json.RawMessage, names map[string]st
 				}
 				var text string
 				if json.Unmarshal(value, &text) != nil {
-					return nil, malformed()
+					return nil, false, malformed()
 				}
 				if text == "" {
+					if field.key == "id" && *field.target != "" {
+						// Prevent continuation empty id:"" from wiping client's stored ID.
+						delete(delta, "id")
+						changed = true
+					}
 					continue
 				}
 				if *field.target != "" && *field.target != text {
-					return nil, malformed()
+					return nil, false, malformed()
 				}
 				if *field.target == "" {
 					*size += chatEncodedTextSize(text)
@@ -68,23 +74,40 @@ func (choice *chatChoice) addToolDeltas(raw json.RawMessage, names map[string]st
 				}
 			}
 		}
+		if isNew && call.id == "" {
+			synth := syntheticToolCallID()
+			call.id = synth
+			*size += chatEncodedTextSize(synth)
+			if encoded, err := json.Marshal(synth); err == nil {
+				delta["id"] = encoded
+				changed = true
+			}
+			if call.kind == "" {
+				call.kind = "function"
+				delta["type"] = json.RawMessage(`"function"`)
+				changed = true
+			}
+		}
 		if call.kind != "" && call.kind != "function" {
-			return nil, malformed()
+			return nil, false, malformed()
 		}
 		if value, exists := delta["function"]; exists && chatHasJSONValue(value) {
 			var fn map[string]json.RawMessage
 			functionChanged := false
 			if json.Unmarshal(value, &fn) != nil || fn == nil {
-				return nil, malformed()
+				return nil, false, malformed()
 			}
 			if value, exists := fn["name"]; exists {
 				var name string
 				if json.Unmarshal(value, &name) != nil {
-					return nil, malformed()
+					return nil, false, malformed()
 				}
 				if name != "" {
 					*size += chatEncodedTextSize(name)
 					call.name.WriteString(name)
+				} else if call.name.Len() > 0 {
+					delete(fn, "name")
+					changed, functionChanged = true, true
 				}
 				if len(names) > 0 {
 					delete(fn, "name")
@@ -94,12 +117,12 @@ func (choice *chatChoice) addToolDeltas(raw json.RawMessage, names map[string]st
 			if value, exists := fn["arguments"]; exists && chatHasJSONValue(value) {
 				var text string
 				if json.Unmarshal(value, &text) != nil {
-					return nil, malformed()
+					return nil, false, malformed()
 				}
 				if aggregate {
 					*size += chatEncodedTextSize(text)
 					if *size > chatAggregateLimit {
-						return nil, failure("upstream_stream_too_large", "WorkBuddy tool arguments exceeded the response limit", 502)
+						return nil, false, failure("upstream_stream_too_large", "WorkBuddy tool arguments exceeded the response limit", 502)
 					}
 					call.arguments.WriteString(text)
 				}
@@ -107,23 +130,40 @@ func (choice *chatChoice) addToolDeltas(raw json.RawMessage, names map[string]st
 			if functionChanged {
 				encoded, err := json.Marshal(fn)
 				if err != nil {
-					return nil, malformed()
+					return nil, false, malformed()
 				}
 				delta["function"] = encoded
 			}
 		}
 		if *size > chatAggregateLimit {
-			return nil, failure("upstream_stream_too_large", "WorkBuddy tool calls exceeded the response limit", 502)
+			return nil, false, failure("upstream_stream_too_large", "WorkBuddy tool calls exceeded the response limit", 502)
 		}
 	}
 	if !changed {
-		return raw, nil
+		return raw, false, nil
 	}
 	encoded, err := json.Marshal(deltas)
 	if err != nil {
-		return nil, malformed()
+		return nil, false, malformed()
 	}
-	return encoded, nil
+	return encoded, true, nil
+}
+
+func isTruncatedToolArguments(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	return !json.Valid([]byte(trimmed))
+}
+
+func (choice *chatChoice) hasTruncatedTools() bool {
+	for _, call := range choice.tools {
+		if isTruncatedToolArguments(call.arguments.String()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (choice *chatChoice) completeTools() bool {

@@ -210,7 +210,7 @@ func TestLoginURLTrustAndOpaqueSessionState(t *testing.T) {
 			}
 			flow := got.(workbuddy.StartResponse)
 			page, _ := url.Parse(flow.URL)
-			if page.Query().Get("version") != "5.9.3" || len(page.Query().Get("loginSessionId")) != 64 || len(flow.State) != 64 || flow.State == page.Query().Get("loginSessionId") || flow.State == "upstream" {
+			if page.Query().Get("version") != "5.13.2" || len(page.Query().Get("loginSessionId")) != 64 || len(flow.State) != 64 || flow.State == page.Query().Get("loginSessionId") || flow.State == "upstream" {
 				t.Fatal("browser version or independent random states are missing")
 			}
 			if flow.ExpiresAt.Before(before.Add(5*time.Minute)) || flow.ExpiresAt.After(time.Now().Add(5*time.Minute)) {

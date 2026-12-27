@@ -457,11 +457,8 @@ func catalogImages(siteID, id string, declared bool) bool {
 	if !declared {
 		return false
 	}
-	if siteID == "workbuddy-ai" {
-		switch id {
-		case "glm-5.3-flash", "glm-5.3", "glm-5.2":
-			return false
-		}
+	if siteID == "workbuddy-ai" && strings.HasPrefix(strings.ToLower(id), "glm-") {
+		return false
 	}
 	return true
 }

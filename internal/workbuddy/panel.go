@@ -226,8 +226,9 @@ func (s *Service) HandleManagement(ctx context.Context, callbackID string, call 
 
 	case method == http.MethodPost && path == base+"/checkin":
 		var req struct {
-			AuthIndex string `json:"auth_index"`
-			Site      string `json:"site"`
+			AuthIndex     string `json:"auth_index"`
+			Site          string `json:"site"`
+			IncludeGrowth bool   `json:"include_growth"`
 		}
 		if len(strings.TrimSpace(string(body))) > 0 {
 			if err := decode(body, &req); err != nil {
@@ -235,13 +236,13 @@ func (s *Service) HandleManagement(ctx context.Context, callbackID string, call 
 			}
 		}
 		if idx := strings.TrimSpace(req.AuthIndex); idx != "" {
-			res, err := s.RunAccountCheckin(ctx, callbackID, call, idx)
+			res, err := s.RunAccountCheckinWithGrowth(ctx, callbackID, call, idx, req.IncludeGrowth)
 			if err != nil {
 				return ManagementResult{}, err
 			}
 			return jsonManagementResult(http.StatusOK, map[string]any{"results": []DailyActionResult{res}})
 		}
-		results, err := s.RunAllDailyActions(ctx, callbackID, call, strings.TrimSpace(req.Site))
+		results, err := s.RunAllDailyActionsWithGrowth(ctx, callbackID, call, strings.TrimSpace(req.Site), req.IncludeGrowth)
 		if err != nil {
 			return ManagementResult{}, err
 		}

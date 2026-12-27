@@ -430,7 +430,7 @@ func credentialFromJSON(raw []byte) (credential, map[string]any, bool, error) {
 }
 
 const (
-	workbuddyAIAppVersion      = "5.12.5"
+	workbuddyAIAppVersion      = globalAppVersion
 	workbuddyAIElectronChrome  = "138.0.7204.251"
 	workbuddyAIElectronVersion = "37.10.3"
 )
@@ -470,18 +470,19 @@ func (auth AuthData) RequestHeaders() (map[string][]string, error) {
 	if auth.ID != id || (auth.FileName != "" && auth.FileName != expectedFileName) {
 		return nil, failure("identity_mismatch", "credential scope does not match the selected account", 400)
 	}
+	av := defaultAppVersionForSite(chosen.id)
 	headers := map[string][]string{
 		"Authorization":    {"Bearer " + stored.AccessToken},
 		"X-User-Id":        {stored.UID},
 		"X-Domain":         {requestDomain(chosen, stored.Domain)},
-		"User-Agent":       {"WorkBuddy/" + appVersion + " " + chosen.appName + "/" + appVersion + " CLI/" + cliVersion},
+		"User-Agent":       {"WorkBuddy/" + av + " " + chosen.appName + "/" + av + " CLI/" + cliVersion},
 		"X-Requested-With": {"XMLHttpRequest"},
 		"X-Product":        {"SaaS"},
 		"X-IDE-Type":       {"WorkBuddy"},
 		"X-Agent-Intent":   {"craft"},
 		"X-Agent-Purpose":  {"conversation"},
 		"X-IDE-Name":       {"WorkBuddy"},
-		"X-IDE-Version":    {appVersion},
+		"X-IDE-Version":    {av},
 	}
 	if stored.EnterpriseID != "" {
 		headers["X-Enterprise-Id"] = []string{stored.EnterpriseID}

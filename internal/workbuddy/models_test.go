@@ -48,9 +48,13 @@ func discover(t *testing.T, s *workbuddy.Service, auth workbuddy.AuthData, mode 
 		if req.Method != "GET" || !strings.HasSuffix(req.URL, "/v3/config") || req.CallbackID != "model-callback" || req.Headers["Authorization"][0] != "Bearer fixture-browser-access" || req.Headers["X-Requested-With"][0] != "XMLHttpRequest" {
 			t.Fatal("configuration request lost host context or browser identity")
 		}
+		wantIDE := "5.13.2"
+		if strings.Contains(req.URL, "workbuddy.ai") {
+			wantIDE = "5.13.4"
+		}
 		for key, value := range map[string]string{
 			"X-Product": "SaaS", "X-IDE-Type": "WorkBuddy", "X-Agent-Intent": "craft",
-			"X-Agent-Purpose": "conversation", "X-IDE-Name": "WorkBuddy", "X-IDE-Version": "5.9.3",
+			"X-Agent-Purpose": "conversation", "X-IDE-Name": "WorkBuddy", "X-IDE-Version": wantIDE,
 		} {
 			if values := req.Headers[key]; len(values) != 1 || values[0] != value {
 				t.Fatalf("configuration client header %s is invalid", key)

@@ -3750,7 +3750,7 @@
                   <span class="field-hint">遇 10085 拒收旧版本时可热更新；留空使用内置默认值</span>
                 </div>
                 <div class="field-control">
-                  <input type="text" id="cfgClientAppVersion" class="cp-input config-time-input" maxlength="32" placeholder="5.9.3" oninput="onConfigFormInput()">
+                  <input type="text" id="cfgClientAppVersion" class="cp-input config-time-input" maxlength="32" placeholder="5.13.2" oninput="onConfigFormInput()">
                 </div>
               </div>
 
@@ -3760,7 +3760,105 @@
                   <span class="field-hint">覆盖 User-Agent 中的 CLI/ 版本号；留空使用内置默认值</span>
                 </div>
                 <div class="field-control">
-                  <input type="text" id="cfgClientCLIVersion" class="cp-input config-time-input" maxlength="32" placeholder="2.165.0" oninput="onConfigFormInput()">
+                  <input type="text" id="cfgClientCLIVersion" class="cp-input config-time-input" maxlength="32" placeholder="2.185.0" oninput="onConfigFormInput()">
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgCNOutboundProfile">国内站出站身份</label>
+                  <span class="field-hint">linux_cli 使用 CLI/2.191.3 身份（豁免 TuringShieldSDK，无需 X-Device-Token）</span>
+                </div>
+                <div class="field-control">
+                  <select id="cfgCNOutboundProfile" class="cp-input" onchange="onConfigFormInput()">
+                    <option value="linux_cli">linux_cli (CLI/2.191.3, 默认)</option>
+                    <option value="desktop">desktop (WorkBuddy 5.13.x)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgDeviceToken">静态 X-Device-Token</label>
+                  <span class="field-hint">可选：桌面端请求附加的 v3:... 设备令牌（留空不发送）</span>
+                </div>
+                <div class="field-control">
+                  <input type="text" id="cfgDeviceToken" class="cp-input" maxlength="4096" placeholder="v3:..." oninput="onConfigFormInput()">
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgDeviceTokenPath">X-Device-Token 文件或目录</label>
+                  <span class="field-hint">可选：5s 热读单文件或按 UID 命名的目录（&lt;dir&gt;/&lt;uid&gt;.txt / .token）</span>
+                </div>
+                <div class="field-control">
+                  <input type="text" id="cfgDeviceTokenPath" class="cp-input" maxlength="512" placeholder="/path/to/device-tokens" oninput="onConfigFormInput()">
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgDeviceTokenIntl">国际版也发送 X-Device-Token</label>
+                  <span class="field-hint">默认关闭，避免多个国际版账号共用同一设备令牌被关联</span>
+                </div>
+                <div class="field-control">
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="cfgDeviceTokenIntl" onchange="onConfigFormInput()">
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgCNBackupOriginEnabled">国内站多源站容灾</label>
+                  <span class="field-hint">遇 408/502/503/504 自动在 copilot.tencent.com、www.workbuddy.cn、wb.tencentbuddy.com 间切换</span>
+                </div>
+                <div class="field-control">
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="cfgCNBackupOriginEnabled" onchange="onConfigFormInput()">
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgPromptCacheKeyEnabled">自动注入 prompt_cache_key</label>
+                  <span class="field-hint">未提供时按会话生成确定性缓存键，提高前缀缓存命中率</span>
+                </div>
+                <div class="field-control">
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="cfgPromptCacheKeyEnabled" onchange="onConfigFormInput()">
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgStreamToolRecoveryEnabled">DSML/Hy4 工具调用泄漏修复</label>
+                  <span class="field-hint">自动将文本中泄漏的 DSML 与 Hy4 工具/思考标签还原为结构化字段</span>
+                </div>
+                <div class="field-control">
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="cfgStreamToolRecoveryEnabled" onchange="onConfigFormInput()">
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgGrowthTasksEnabled">签到后自动领取成长中心奖励</label>
+                  <span class="field-hint">仅限个人账号，执行旅行领奖/新手礼/CN补偿/已完成任务领取（遇 11140 立即终止）</span>
+                </div>
+                <div class="field-control">
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="cfgGrowthTasksEnabled" onchange="onConfigFormInput()">
+                    <span class="toggle-slider"></span>
+                  </label>
                 </div>
               </div>
             </div>
@@ -5732,7 +5830,15 @@
         tool_obfuscation_mode: el("cfgToolObfuscationMode").value || "auto",
         stream_resume_enabled: el("cfgStreamResumeEnabled").checked,
         client_app_version: el("cfgClientAppVersion").value.trim(),
-        client_cli_version: el("cfgClientCLIVersion").value.trim()
+        client_cli_version: el("cfgClientCLIVersion").value.trim(),
+        cn_outbound_profile: el("cfgCNOutboundProfile").value || "desktop",
+        device_token: el("cfgDeviceToken").value.trim(),
+        device_token_path: el("cfgDeviceTokenPath").value.trim(),
+        device_token_intl: el("cfgDeviceTokenIntl").checked,
+        cn_backup_origin_enabled: el("cfgCNBackupOriginEnabled").checked,
+        prompt_cache_key_enabled: el("cfgPromptCacheKeyEnabled").checked,
+        stream_tool_recovery_enabled: el("cfgStreamToolRecoveryEnabled").checked,
+        growth_tasks_enabled: el("cfgGrowthTasksEnabled").checked
       };
     }
 
@@ -5800,7 +5906,15 @@
         cur.tool_obfuscation_mode !== savedConfigSnapshot.tool_obfuscation_mode ||
         cur.stream_resume_enabled !== savedConfigSnapshot.stream_resume_enabled ||
         cur.client_app_version !== savedConfigSnapshot.client_app_version ||
-        cur.client_cli_version !== savedConfigSnapshot.client_cli_version;
+        cur.client_cli_version !== savedConfigSnapshot.client_cli_version ||
+        cur.cn_outbound_profile !== savedConfigSnapshot.cn_outbound_profile ||
+        cur.device_token !== savedConfigSnapshot.device_token ||
+        cur.device_token_path !== savedConfigSnapshot.device_token_path ||
+        cur.device_token_intl !== savedConfigSnapshot.device_token_intl ||
+        cur.cn_backup_origin_enabled !== savedConfigSnapshot.cn_backup_origin_enabled ||
+        cur.prompt_cache_key_enabled !== savedConfigSnapshot.prompt_cache_key_enabled ||
+        cur.stream_tool_recovery_enabled !== savedConfigSnapshot.stream_tool_recovery_enabled ||
+        cur.growth_tasks_enabled !== savedConfigSnapshot.growth_tasks_enabled;
       el("btnResetConfig").disabled = !dirty;
       el("btnSaveConfig").disabled = !dirty || !validTime || !guard.valid;
 
@@ -5851,7 +5965,15 @@
         tool_obfuscation_mode: cfg.tool_obfuscation_mode || "auto",
         stream_resume_enabled: cfg.stream_resume_enabled === true,
         client_app_version: typeof cfg.client_app_version === "string" ? cfg.client_app_version : "",
-        client_cli_version: typeof cfg.client_cli_version === "string" ? cfg.client_cli_version : ""
+        client_cli_version: typeof cfg.client_cli_version === "string" ? cfg.client_cli_version : "",
+        cn_outbound_profile: cfg.cn_outbound_profile === "desktop" ? "desktop" : "linux_cli",
+        device_token: typeof cfg.device_token === "string" ? cfg.device_token : "",
+        device_token_path: typeof cfg.device_token_path === "string" ? cfg.device_token_path : "",
+        device_token_intl: cfg.device_token_intl === true,
+        cn_backup_origin_enabled: cfg.cn_backup_origin_enabled !== false,
+        prompt_cache_key_enabled: cfg.prompt_cache_key_enabled !== false,
+        stream_tool_recovery_enabled: cfg.stream_tool_recovery_enabled !== false,
+        growth_tasks_enabled: cfg.growth_tasks_enabled === true
       };
       el("cfgCnPrefix").checked = savedConfigSnapshot.cn_model_prefix;
       el("cfgIntlPrefix").checked = savedConfigSnapshot.intl_model_prefix;
@@ -5872,6 +5994,14 @@
       el("cfgStreamResumeEnabled").checked = savedConfigSnapshot.stream_resume_enabled;
       el("cfgClientAppVersion").value = savedConfigSnapshot.client_app_version;
       el("cfgClientCLIVersion").value = savedConfigSnapshot.client_cli_version;
+      el("cfgCNOutboundProfile").value = savedConfigSnapshot.cn_outbound_profile;
+      el("cfgDeviceToken").value = savedConfigSnapshot.device_token;
+      el("cfgDeviceTokenPath").value = savedConfigSnapshot.device_token_path;
+      el("cfgDeviceTokenIntl").checked = savedConfigSnapshot.device_token_intl;
+      el("cfgCNBackupOriginEnabled").checked = savedConfigSnapshot.cn_backup_origin_enabled;
+      el("cfgPromptCacheKeyEnabled").checked = savedConfigSnapshot.prompt_cache_key_enabled;
+      el("cfgStreamToolRecoveryEnabled").checked = savedConfigSnapshot.stream_tool_recovery_enabled;
+      el("cfgGrowthTasksEnabled").checked = savedConfigSnapshot.growth_tasks_enabled;
       renderFallbackPickerUI();
       ensureFallbackCatalog();
       el("prefixWarningBanner").hidden = savedConfigSnapshot.cn_model_prefix || savedConfigSnapshot.intl_model_prefix;

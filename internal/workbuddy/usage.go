@@ -25,27 +25,38 @@ const (
 
 // TokenUsage captures normalized token counts for a single chat execution.
 type TokenUsage struct {
-	InputTokens  int64 `json:"input_tokens"`
-	OutputTokens int64 `json:"output_tokens"`
-	CachedTokens int64 `json:"cached_tokens,omitempty"`
-	TotalTokens  int64 `json:"total_tokens"`
+	InputTokens    int64   `json:"input_tokens"`
+	OutputTokens   int64   `json:"output_tokens"`
+	CachedTokens   int64   `json:"cached_tokens,omitempty"`
+	TotalTokens    int64   `json:"total_tokens"`
+	UpstreamCredit float64 `json:"upstream_credit,omitempty"`
 }
 
 // tokenUsageFields holds the usage shapes used by OpenAI Chat, Anthropic
 // Messages, and OpenAI Responses. Responses nests its usage object under the
 // response.completed event's "response" field.
 type tokenUsageFields struct {
-	PromptTokens        int64 `json:"prompt_tokens"`
-	CompletionTokens    int64 `json:"completion_tokens"`
-	TotalTokens         int64 `json:"total_tokens"`
-	InputTokens         int64 `json:"input_tokens"`
-	OutputTokens        int64 `json:"output_tokens"`
-	CacheReadInput      int64 `json:"cache_read_input_tokens"`
-	PromptTokensDetails *struct {
-		CachedTokens int64 `json:"cached_tokens"`
+	PromptTokens         int64    `json:"prompt_tokens"`
+	CompletionTokens     int64    `json:"completion_tokens"`
+	TotalTokens          int64    `json:"total_tokens"`
+	InputTokens          int64    `json:"input_tokens"`
+	OutputTokens         int64    `json:"output_tokens"`
+	CacheReadInput       int64    `json:"cache_read_input_tokens"`
+	CacheReadTokens      int64    `json:"cache_read_tokens"`
+	CachedTokens         int64    `json:"cached_tokens"`
+	PromptCacheHitTokens int64    `json:"prompt_cache_hit_tokens"`
+	Credit               *float64 `json:"credit"`
+	PromptTokensDetails  *struct {
+		CachedTokens         int64 `json:"cached_tokens"`
+		CacheReadTokens      int64 `json:"cache_read_tokens"`
+		CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
+		PromptCacheHitTokens int64 `json:"prompt_cache_hit_tokens"`
 	} `json:"prompt_tokens_details"`
 	InputTokensDetails *struct {
-		CachedTokens int64 `json:"cached_tokens"`
+		CachedTokens         int64 `json:"cached_tokens"`
+		CacheReadTokens      int64 `json:"cache_read_tokens"`
+		CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
+		PromptCacheHitTokens int64 `json:"prompt_cache_hit_tokens"`
 	} `json:"input_tokens_details"`
 }
 
@@ -879,23 +890,45 @@ func tokenUsageFromFields(fields *tokenUsageFields) (TokenUsage, bool) {
 	if out == 0 {
 		out = fields.OutputTokens
 	}
-	cached := fields.CacheReadInput
-	if cached == 0 && fields.PromptTokensDetails != nil {
-		cached = fields.PromptTokensDetails.CachedTokens
+	cached := max(
+		fields.CacheReadInput,
+		fields.CacheReadTokens,
+		fields.CachedTokens,
+		fields.PromptCacheHitTokens,
+	)
+	if fields.PromptTokensDetails != nil {
+		cached = max(
+			cached,
+			fields.PromptTokensDetails.CachedTokens,
+			fields.PromptTokensDetails.CacheReadTokens,
+			fields.PromptTokensDetails.CacheReadInputTokens,
+			fields.PromptTokensDetails.PromptCacheHitTokens,
+		)
 	}
-	if cached == 0 && fields.InputTokensDetails != nil {
-		cached = fields.InputTokensDetails.CachedTokens
+	if fields.InputTokensDetails != nil {
+		cached = max(
+			cached,
+			fields.InputTokensDetails.CachedTokens,
+			fields.InputTokensDetails.CacheReadTokens,
+			fields.InputTokensDetails.CacheReadInputTokens,
+			fields.InputTokensDetails.PromptCacheHitTokens,
+		)
+	}
+	var credit float64
+	if fields.Credit != nil && !math.IsNaN(*fields.Credit) && !math.IsInf(*fields.Credit, 0) && *fields.Credit > 0 {
+		credit = *fields.Credit
 	}
 	total := fields.TotalTokens
 	if total == 0 {
 		total = in + out
 	}
-	if in > 0 || out > 0 || total > 0 || cached > 0 {
+	if in > 0 || out > 0 || total > 0 || cached > 0 || credit > 0 {
 		return TokenUsage{
-			InputTokens:  in,
-			OutputTokens: out,
-			CachedTokens: cached,
-			TotalTokens:  total,
+			InputTokens:    in,
+			OutputTokens:   out,
+			CachedTokens:   cached,
+			TotalTokens:    total,
+			UpstreamCredit: credit,
 		}, true
 	}
 	return TokenUsage{}, false
@@ -914,6 +947,9 @@ func mergeTokenUsage(current, next TokenUsage) TokenUsage {
 	}
 	if next.CachedTokens > merged.CachedTokens {
 		merged.CachedTokens = next.CachedTokens
+	}
+	if next.UpstreamCredit > merged.UpstreamCredit {
+		merged.UpstreamCredit = next.UpstreamCredit
 	}
 	if total := merged.InputTokens + merged.OutputTokens; total > merged.TotalTokens {
 		merged.TotalTokens = total

@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,7 +38,14 @@ func normalizeToolSchema(raw json.RawMessage) (json.RawMessage, error) {
 	if !toolSchemaDepthOK(root, 0) {
 		return nil, failure("invalid_request", "tool parameter schemas exceed the maximum depth of 64", 400)
 	}
-	changed := fitToolSchema(root)
+	changed := false
+	if wrapped, ok := wrapLegacyFieldMapRoot(root); ok {
+		root = wrapped
+		changed = true
+	}
+	if fitToolSchema(root) {
+		changed = true
+	}
 	if fitToolShape(root) {
 		changed = true
 	}
@@ -109,8 +117,32 @@ func toolSchemaDepthOK(value any, depth int) bool {
 func fitToolSchema(s map[string]any) bool {
 	changed := false
 	if pattern, ok := s["pattern"].(string); ok {
-		if repaired := toolSchemaPattern(pattern); repaired != pattern {
+		repaired := toolSchemaPattern(pattern)
+		if isRE2IncompatiblePattern(repaired) {
+			delete(s, "pattern")
+			changed = true
+		} else if repaired != pattern {
 			s["pattern"] = repaired
+			changed = true
+		}
+	}
+	if pp, ok := s["patternProperties"].(map[string]any); ok && len(pp) > 0 {
+		normalized := make(map[string]any, len(pp))
+		ppChanged := false
+		for key, val := range pp {
+			nk := normalizeUnderscoreEscapes(key)
+			if nk != key {
+				ppChanged = true
+			}
+			if prev, exists := normalized[nk]; exists {
+				normalized[nk] = map[string]any{"allOf": []any{prev, val}}
+				ppChanged = true
+			} else {
+				normalized[nk] = val
+			}
+		}
+		if ppChanged {
+			s["patternProperties"] = normalized
 			changed = true
 		}
 	}
@@ -142,7 +174,114 @@ func fitToolSchema(s map[string]any) bool {
 	return changed
 }
 
+var (
+	re2UnderscoreEscapesRE = regexp.MustCompile(`\\+_`)
+	re2BackrefRE           = regexp.MustCompile(`(^|[^\\])(\\\\)*\\[1-9]`)
+	re2UnicodeEscapeRE     = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
+	re2UnsupportedMarkers  = []string{`(?=`, `(?!`, `(?<=`, `(?<!`, `(?>`, `(?(`, `(?#`, `\k<`, `\G`, `\K`, `\R`, `\h`, `\Z`}
+	toolSchemaValuedKeys   = map[string]bool{
+		"properties": true, "patternProperties": true, "$defs": true, "definitions": true,
+		"dependentSchemas": true, "dependencies": true, "items": true, "additionalItems": true,
+		"contains": true, "unevaluatedItems": true, "additionalProperties": true,
+		"unevaluatedProperties": true, "propertyNames": true, "not": true, "if": true,
+		"then": true, "else": true, "contentSchema": true,
+	}
+	toolSchemaMetadataNullKeys = [...]string{"description", "title", "format", "pattern", "default"}
+	toolSchemaTypeAliases      = map[string]string{
+		"str": "string", "int": "integer", "bool": "boolean",
+		"dict": "object", "list": "array", "float": "number",
+	}
+)
+
+func normalizeUnderscoreEscapes(pattern string) string {
+	if !strings.Contains(pattern, `\_`) {
+		return pattern
+	}
+	return re2UnderscoreEscapesRE.ReplaceAllStringFunc(pattern, func(m string) string {
+		if len(m)%2 == 0 {
+			return m[1:]
+		}
+		return m
+	})
+}
+
+func isRE2IncompatiblePattern(pattern string) bool {
+	for _, marker := range re2UnsupportedMarkers {
+		if strings.Contains(pattern, marker) {
+			return true
+		}
+	}
+	if re2BackrefRE.MatchString(pattern) {
+		return true
+	}
+	// JSON Schema regexes use JS-style \uXXXX escapes; translate to Go RE2
+	// \x{XXXX} only on the temporary compile-check copy so valid \u0000
+	// patterns are preserved for upstream.
+	testPattern := re2UnicodeEscapeRE.ReplaceAllString(pattern, `\x{$1}`)
+	_, err := regexp.Compile(testPattern)
+	return err != nil
+}
+
+func wrapLegacyFieldMapRoot(root map[string]any) (map[string]any, bool) {
+	if len(root) == 0 {
+		return nil, false
+	}
+	hasRequiredBool := false
+	for name, val := range root {
+		if strings.HasPrefix(name, "$") || strings.HasPrefix(name, "x-") || name == "const" || name == "default" {
+			return nil, false
+		}
+		field, ok := val.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if reqRaw, exists := field["required"]; exists {
+			if _, isBool := reqRaw.(bool); !isBool {
+				return nil, false
+			}
+			hasRequiredBool = true
+		}
+		if toolSchemaValuedKeys[name] {
+			_, hasType := field["type"]
+			_, hasEnum := field["enum"]
+			_, hasReq := field["required"].(bool)
+			if !hasType && !hasEnum && !hasReq {
+				return nil, false
+			}
+		}
+	}
+	if !hasRequiredBool {
+		return nil, false
+	}
+	props := make(map[string]any, len(root))
+	var required []any
+	for name, val := range root {
+		src := val.(map[string]any)
+		copied := make(map[string]any, len(src))
+		maps.Copy(copied, src)
+		if req, ok := copied["required"].(bool); ok {
+			delete(copied, "required")
+			if req {
+				required = append(required, name)
+			}
+		}
+		props[name] = copied
+	}
+	out := map[string]any{
+		"type":       "object",
+		"properties": props,
+	}
+	if len(required) > 0 {
+		slices.SortFunc(required, func(a, b any) int {
+			return strings.Compare(a.(string), b.(string))
+		})
+		out["required"] = required
+	}
+	return out, true
+}
+
 func toolSchemaPattern(pattern string) string {
+	pattern = normalizeUnderscoreEscapes(pattern)
 	if !strings.Contains(pattern, `\0`) {
 		return pattern
 	}
@@ -172,6 +311,12 @@ func toolSchemaPattern(pattern string) string {
 
 func fitToolShape(s map[string]any) bool {
 	changed := false
+	for _, mk := range toolSchemaMetadataNullKeys {
+		if val, exists := s[mk]; exists && val == nil {
+			delete(s, mk)
+			changed = true
+		}
+	}
 	if value, exists := s["type"]; exists {
 		list, ok := value.([]any)
 		if !ok {
@@ -184,6 +329,9 @@ func fitToolShape(s map[string]any) bool {
 				continue
 			}
 			name = strings.ToLower(name)
+			if alias, ok := toolSchemaTypeAliases[name]; ok {
+				name = alias
+			}
 			switch name {
 			case "string", "number", "integer", "boolean", "object", "array", "null":
 			default:

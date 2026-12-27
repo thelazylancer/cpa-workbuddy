@@ -24,9 +24,18 @@ type chatChoice struct {
 	reasoning *chatReasoningResponse
 }
 
+type chatStreamOptions struct {
+	recoverMarkup bool
+	allowedTools  map[string]bool
+}
+
 // consumeChatStream translates the upstream SSE stream without retaining its
 // transport chunks. A terminal read may still contain the final event bytes.
 func consumeChatStream(read func() ([]byte, bool, error), model string, toolNames map[string]string, emit func([]byte) error) ([]byte, error) {
+	return consumeChatStreamWithOptions(read, model, toolNames, emit, chatStreamOptions{})
+}
+
+func consumeChatStreamWithOptions(read func() ([]byte, bool, error), model string, toolNames map[string]string, emit func([]byte) error, opts chatStreamOptions) ([]byte, error) {
 	choices := make(map[int]*chatChoice)
 	top := make(map[string]json.RawMessage)
 	modelJSON, err := json.Marshal(model)
@@ -35,6 +44,12 @@ func consumeChatStream(read func() ([]byte, bool, error), model string, toolName
 	}
 	var decoder eventStreamDecoder
 	var done bool
+	var dsmlRepair *dsmlMarkupRepair
+	var recoveredStreamFrames [][]byte
+	var recoveredAnyDSML bool
+	if opts.recoverMarkup && emit != nil && len(opts.allowedTools) > 0 {
+		dsmlRepair = newDSMLMarkupRepair(opts.allowedTools)
+	}
 	aggregateSize := 0
 	malformed := func() error {
 		return failure("upstream_stream_malformed", "WorkBuddy returned an invalid chat stream", 502)
@@ -56,28 +71,7 @@ func consumeChatStream(read func() ([]byte, bool, error), model string, toolName
 		}
 		return true
 	}
-	processEvent := func(event streamEvent) error {
-		eventName, fields, hasData := event.name, event.fields, event.hasData
-		if !hasData {
-			if eventName == "error" {
-				return failure("upstream_stream_error", "WorkBuddy chat stream failed", 502)
-			}
-			return nil
-		}
-		payload := bytes.TrimSpace(event.data)
-		if bytes.Equal(payload, []byte("[DONE]")) {
-			if eventName == "error" {
-				return failure("upstream_stream_error", "WorkBuddy chat stream failed", 502)
-			}
-			if !complete() {
-				return incomplete()
-			}
-			done = true
-			if emit != nil {
-				return emit([]byte("data: [DONE]\n\n"))
-			}
-			return nil
-		}
+	processSinglePayload := func(payload []byte, eventName string, fields []byte) error {
 		var chunk map[string]json.RawMessage
 		if !utf8.Valid(payload) || json.Unmarshal(payload, &chunk) != nil || chunk == nil {
 			return malformed()
@@ -93,6 +87,7 @@ func consumeChatStream(read func() ([]byte, bool, error), model string, toolName
 			return malformed()
 		}
 		seen := make(map[int]bool, len(rawChoices))
+		chunkModified := false
 		for choiceIndex, rawChoice := range rawChoices {
 			var wire map[string]json.RawMessage
 			if json.Unmarshal(rawChoice, &wire) != nil || wire == nil {
@@ -124,16 +119,20 @@ func consumeChatStream(read func() ([]byte, bool, error), model string, toolName
 					return malformed()
 				}
 			}
+			choiceModified := false
 			for key, raw := range delta {
 				if key == "tool_calls" {
 					if !chatHasJSONValue(raw) {
 						continue
 					}
-					fitted, err := choice.addToolDeltas(raw, toolNames, emit == nil, &aggregateSize)
+					fitted, modified, err := choice.addToolDeltas(raw, toolNames, emit == nil, &aggregateSize)
 					if err != nil {
 						return err
 					}
-					delta[key] = fitted
+					if modified {
+						delta[key] = fitted
+						choiceModified = true
+					}
 					continue
 				}
 				if key == "reasoning_content" || key == "reasoning" || key == "reasoning_details" {
@@ -157,6 +156,22 @@ func consumeChatStream(read func() ([]byte, bool, error), model string, toolName
 				var text string
 				if json.Unmarshal(raw, &text) != nil || choice.finished && text != "" {
 					return malformed()
+				}
+				if key == "content" && dsmlRepair != nil && index == 0 && len(choice.tools) == 0 &&
+					(dsmlRepair.hasPending() || strings.Contains(text, "<") || strings.Contains(text, "DSML") || strings.Contains(text, "｜")) {
+					rewritten, calls := dsmlRepair.feed(text)
+					if len(calls) > 0 {
+						recoveredAnyDSML = true
+						recoveredStreamFrames = append(recoveredStreamFrames, toolCallDeltaFrames(calls, modelJSON)...)
+					}
+					if rewritten != text {
+						encoded, err := json.Marshal(rewritten)
+						if err != nil {
+							return malformed()
+						}
+						delta[key] = encoded
+						choiceModified = true
+					}
 				}
 				if emit == nil {
 					aggregateSize += chatEncodedTextSize(text)
@@ -184,6 +199,26 @@ func consumeChatStream(read func() ([]byte, bool, error), model string, toolName
 				if !choice.completeTools() || reason == "tool_calls" && len(choice.tools) == 0 {
 					return malformed()
 				}
+				if emit == nil && reason == "length" && choice.hasTruncatedTools() {
+					return failure("upstream_stream_incomplete", "WorkBuddy truncated tool call arguments before completion", 502)
+				}
+				if dsmlRepair != nil && index == 0 && dsmlRepair.hasPending() {
+					tail := dsmlRepair.flush()
+					if tail != "" {
+						if delta == nil {
+							delta = make(map[string]json.RawMessage)
+						}
+						existing := compatibilityString(delta["content"])
+						if encoded, err := json.Marshal(existing + tail); err == nil {
+							delta["content"] = encoded
+							choiceModified = true
+						}
+					}
+				}
+				if dsmlRepair != nil && index == 0 && recoveredAnyDSML && reason == "stop" {
+					wire["finish_reason"] = json.RawMessage(`"tool_calls"`)
+					choiceModified = true
+				}
 				if emit != nil && len(toolNames) > 0 && len(choice.tools) > 0 {
 					if delta == nil {
 						delta = make(map[string]json.RawMessage)
@@ -191,6 +226,7 @@ func consumeChatStream(read func() ([]byte, bool, error), model string, toolName
 					if err := choice.finishToolNames(delta, toolNames); err != nil {
 						return err
 					}
+					choiceModified = true
 				}
 				choice.finished = true
 			}
@@ -205,7 +241,7 @@ func consumeChatStream(read func() ([]byte, bool, error), model string, toolName
 					}
 				}
 			}
-			if emit != nil && len(toolNames) > 0 && delta != nil {
+			if emit != nil && choiceModified && delta != nil {
 				encoded, err := json.Marshal(delta)
 				if err != nil {
 					return malformed()
@@ -216,10 +252,24 @@ func consumeChatStream(read func() ([]byte, bool, error), model string, toolName
 					return malformed()
 				}
 				rawChoices[choiceIndex] = encoded
+				chunkModified = true
+			} else if emit != nil && choiceModified {
+				encoded, err := json.Marshal(wire)
+				if err != nil {
+					return malformed()
+				}
+				rawChoices[choiceIndex] = encoded
+				chunkModified = true
 			}
 		}
 		if emit != nil {
-			if len(toolNames) > 0 {
+			for _, extra := range recoveredStreamFrames {
+				if err := emit(extra); err != nil {
+					return err
+				}
+			}
+			recoveredStreamFrames = recoveredStreamFrames[:0]
+			if chunkModified {
 				encoded, err := json.Marshal(rawChoices)
 				if err != nil {
 					return malformed()
@@ -249,6 +299,35 @@ func consumeChatStream(read func() ([]byte, bool, error), model string, toolName
 		}
 		if aggregateSize > chatAggregateLimit {
 			return tooLarge()
+		}
+		return nil
+	}
+	processEvent := func(event streamEvent) error {
+		eventName, fields, hasData := event.name, event.fields, event.hasData
+		if !hasData {
+			if eventName == "error" {
+				return failure("upstream_stream_error", "WorkBuddy chat stream failed", 502)
+			}
+			return nil
+		}
+		payload := bytes.TrimSpace(event.data)
+		if bytes.Equal(payload, []byte("[DONE]")) {
+			if eventName == "error" {
+				return failure("upstream_stream_error", "WorkBuddy chat stream failed", 502)
+			}
+			if !complete() {
+				return incomplete()
+			}
+			done = true
+			if emit != nil {
+				return emit([]byte("data: [DONE]\n\n"))
+			}
+			return nil
+		}
+		for _, part := range splitSSEJSONObjects(payload) {
+			if err := processSinglePayload(part, eventName, fields); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -297,6 +376,39 @@ func consumeChatStream(read func() ([]byte, bool, error), model string, toolName
 			message["tool_calls"] = choice.aggregatedTools(toolNames)
 			if choice.content.Len() == 0 {
 				message["content"] = nil
+			}
+		} else if opts.recoverMarkup && strings.Trim(string(choice.fields["finish_reason"]), `"`) == "stop" && choice.content.Len() > 0 {
+			newContent, recoveredReasoning, recoveredCalls := repairAggregatedMarkup(choice.content.String(), opts.allowedTools)
+			if recoveredReasoning != "" {
+				if _, exists := message["reasoning_content"]; !exists {
+					message["reasoning_content"] = recoveredReasoning
+				}
+			}
+			if len(recoveredCalls) > 0 {
+				calls := make([]map[string]any, 0, len(recoveredCalls))
+				for _, c := range recoveredCalls {
+					calls = append(calls, map[string]any{
+						"id":   c.ID,
+						"type": "function",
+						"function": map[string]string{
+							"name":      resolveRestoredToolName(c.Name, toolNames),
+							"arguments": c.Arguments,
+						},
+					})
+				}
+				message["tool_calls"] = calls
+				choice.fields["finish_reason"] = json.RawMessage(`"tool_calls"`)
+				if strings.TrimSpace(newContent) == "" {
+					message["content"] = nil
+				} else {
+					message["content"] = newContent
+				}
+			} else if newContent != choice.content.String() {
+				if strings.TrimSpace(newContent) == "" {
+					message["content"] = nil
+				} else {
+					message["content"] = newContent
+				}
 			}
 		}
 		messageJSON, err := json.Marshal(message)

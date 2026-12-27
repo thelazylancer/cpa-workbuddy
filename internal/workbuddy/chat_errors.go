@@ -20,6 +20,7 @@ const (
 type upstreamFailure struct {
 	codes   []string
 	resetAt int64
+	noRetry bool
 }
 
 func readUpstreamFailure(body []byte) upstreamFailure {
@@ -53,6 +54,16 @@ func readUpstreamFailure(body []byte) upstreamFailure {
 		}
 		if result.resetAt == 0 {
 			result.resetAt = upstreamResetAt(value)
+		}
+		if !result.noRetry {
+			if rawPolicy, ok := value["retry_policy"]; ok {
+				var policy struct {
+					Retry *bool `json:"retry"`
+				}
+				if json.Unmarshal(rawPolicy, &policy) == nil && policy.Retry != nil && !*policy.Retry {
+					result.noRetry = true
+				}
+			}
 		}
 		visit(value["error"], depth+1)
 		visit(value["data"], depth+1)
@@ -134,7 +145,7 @@ func chatCorrectionSignals(status int, body []byte) (refused, afterTools bool) {
 	}
 	text := strings.ToLower(string(body))
 	detail := readUpstreamFailure(body)
-	refused = detail.has("11128") || strings.Contains(text, "unapproved channel") || strings.Contains(text, "illegal api invocation")
+	refused = detail.has("11128") || detail.has("11-128") || channelCheckCodeRE.Match(body) || strings.Contains(text, "unapproved channel") || strings.Contains(text, "illegal api invocation")
 	afterTools = detail.has("11153") || strings.Contains(text, "must end with a user message")
 	return refused, afterTools
 }
@@ -167,8 +178,38 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 		code, message, matched = "thinking_signature_rejected", "WorkBuddy rejected a Messages thinking signature", "11159"
 	case upstream.has("11153"):
 		code, message, matched = "tool_continuation_rejected", "WorkBuddy rejected the tool continuation shape", "11153"
-	case upstream.has("11128") || strings.Contains(text, "unapproved channel") || strings.Contains(text, "illegal api invocation"):
+	case upstream.has("11128") || upstream.has("11-128") || channelCheckCodeRE.Match(body) || strings.Contains(text, "unapproved channel") || strings.Contains(text, "illegal api invocation"):
 		code, message, matched = "channel_rejected", "WorkBuddy rejected the client prompt shape", "11128"
+	case status == http.StatusTooManyRequests && (strings.Contains(text, "queue.waiting.title") || upstream.has("6020") || upstream.has("6021") || upstream.has("6022")):
+		code, message = "upstream_queue_waiting", "WorkBuddy capacity queue is waiting; retry later without cooling the account"
+		switch {
+		case upstream.has("6020"):
+			matched = "6020"
+		case upstream.has("6021"):
+			matched = "6021"
+		case upstream.has("6022"):
+			matched = "6022"
+		default:
+			matched = "queue_waiting"
+		}
+	case upstream.has("11102"):
+		code, message, status, matched = "model_not_found", "WorkBuddy account does not serve the requested model", http.StatusBadRequest, "11102"
+	case upstream.has("11158"):
+		code, message, status, matched = "model_account_blocked", "WorkBuddy blocked this model for the current account type", http.StatusForbidden, "11158"
+	case upstream.has("11129"):
+		code, message, status, matched = "tool_schema_invalid", "WorkBuddy rejected an invalid tool parameter schema", http.StatusBadRequest, "11129"
+	case upstream.has("11133"):
+		code, message, status, matched = "model_param_invalid", "WorkBuddy rejected invalid model request parameters", http.StatusBadRequest, "11133"
+	case upstream.has("11134"):
+		code, message, status, matched = "provider_overloaded", "WorkBuddy model provider is temporarily overloaded", http.StatusServiceUnavailable, "11134"
+	case upstream.has("11135"):
+		code, message, status, matched = "invalid_image_data", "WorkBuddy rejected invalid image input data", http.StatusBadRequest, "11135"
+	case upstream.has("11148"):
+		code, message, status, matched = "tool_sequence_mismatch", "WorkBuddy rejected mismatched tool call/result sequence", http.StatusBadRequest, "11148"
+	case upstream.has("11150"):
+		code, message, status, matched = "reasoning_effort_required", "WorkBuddy requires an explicit reasoning effort for this model", http.StatusBadRequest, "11150"
+	case upstream.has("11151"):
+		code, message, status, matched = "empty_content", "WorkBuddy rejected empty message content", http.StatusBadRequest, "11151"
 	case upstream.has("context_length_exceeded") || upstream.has("context_window_exceeded") || strings.Contains(text, "maximum context length") || strings.Contains(text, "context window exceeded") || strings.Contains(text, "上下文超限"):
 		code, message = "context_length_exceeded", "WorkBuddy rejected a request exceeding the model context limit"
 	case upstream.has("6004"):
@@ -225,6 +266,7 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 		UpstreamCode:     matched,
 		RetryAfter:       retryAfter,
 		CredentialScoped: credentialScoped,
+		NoRetry:          upstream.noRetry,
 		modelResetAt:     modelResetAt,
 	}
 }

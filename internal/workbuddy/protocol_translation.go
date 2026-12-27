@@ -89,7 +89,7 @@ func (prepared *preparedChat) consume(read func() ([]byte, bool, error), emit fu
 		if prepared.messages {
 			return consumeMessagesStream(read, prepared.model, prepared.toolNames, emit)
 		}
-		return consumeChatStream(read, prepared.model, prepared.toolNames, emit)
+		return consumeChatStreamWithOptions(read, prepared.model, prepared.toolNames, emit, prepared.streamOpts)
 	}
 	t := prepared.translation
 	if t == nil || t.from == t.to {

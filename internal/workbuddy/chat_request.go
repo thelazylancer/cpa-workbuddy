@@ -46,6 +46,8 @@ type preparedChat struct {
 	translation         *chatTranslation
 	catalog             *CatalogModel
 	toolObfuscationMode string
+	disableGzip         bool
+	streamOpts          chatStreamOptions
 }
 
 const maxChatPayload = 32 << 20
@@ -120,7 +122,7 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 		prepared.upstreamModel = model
 		prepared.catalog = capabilities
 		prepared.toolObfuscationMode = s.effectiveToolObfuscationMode()
-		s.applyVersionOverrides(chosen, prepared.request.Headers)
+		s.applyOutboundIdentity(chosen, stored, prepared.request.Headers, true)
 		if prepared.toolObfuscationMode == ToolObfuscationAlways {
 			if err := prepared.applyStrategy(chatStrategy{unflagMessages: true, obfuscateTools: true}); err != nil {
 				return preparedChat{}, err
@@ -159,10 +161,14 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 	if err != nil {
 		return preparedChat{}, err
 	}
+	if err := guardEmptyTextParts(messages); err != nil {
+		return preparedChat{}, err
+	}
 	toolNames, err := fitChatTools(body, messages)
 	if err != nil {
 		return preparedChat{}, err
 	}
+	inlineKimiToolRefs(body, chosen.id, model)
 	for i := range messages {
 		if messages[i].role == "developer" {
 			messages[i].fields["role"] = json.RawMessage(`"system"`)
@@ -187,6 +193,7 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 		}
 		delete(body, "max_completion_tokens")
 	}
+	ensureMinOutputBudget(body, capabilities)
 	body["model"], err = json.Marshal(model)
 	if err != nil {
 		return preparedChat{}, failure("invalid_request", "cannot encode chat model", 400)
@@ -203,8 +210,12 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 	if err != nil {
 		return preparedChat{}, failure("invalid_request", "cannot encode stream options", 400)
 	}
+	if s.Config().PromptCacheKeyEnabled {
+		injectPromptCacheKey(body, chosen.id, req.AuthID, chatHeader(headers, "X-Conversation-ID"))
+	}
+	normalizeEmptyStopField(body)
 	setChatHeaders(headers)
-	s.applyVersionOverrides(chosen, headers)
+	s.applyOutboundIdentity(chosen, stored, headers, false)
 	headers["Content-Encoding"] = []string{"gzip"}
 	headers["Accept"] = []string{"application/json"}
 	if chosen.id == "workbuddy-ai" {
@@ -216,8 +227,20 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 			return preparedChat{}, err
 		}
 	}
+	chatURL := chosen.endpoint + "/v2/chat/completions"
+	if chosen.id == "workbuddy" && s.Config().CNBackupOriginEnabled {
+		chatURL = s.pickCNChatOrigin(nil) + "/v2/chat/completions"
+	} else if chosen.id == "workbuddy-ai" && s.shouldUseIntlConsole(req.AuthID) {
+		chatURL = chosen.endpoint + "/console/chat/completions"
+	}
+	var streamOpts chatStreamOptions
+	if s.Config().StreamToolRecoveryEnabled {
+		if allowed := collectDeclaredToolAllowlist(body); len(allowed) > 0 {
+			streamOpts = chatStreamOptions{recoverMarkup: true, allowedTools: allowed}
+		}
+	}
 	prepared := preparedChat{
-		request:             hostRequest{Method: http.MethodPost, URL: chosen.endpoint + "/v2/chat/completions", Headers: headers, HostCallbackID: req.HostCallbackID},
+		request:             hostRequest{Method: http.MethodPost, URL: chatURL, Headers: headers, HostCallbackID: req.HostCallbackID},
 		model:               req.Model,
 		upstreamModel:       model,
 		toolNames:           toolNames,
@@ -226,6 +249,7 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 		translation:         translation,
 		catalog:             capabilities,
 		toolObfuscationMode: s.effectiveToolObfuscationMode(),
+		streamOpts:          streamOpts,
 	}
 	strategy := s.compatibility.strategy(prepared.key)
 	if prepared.toolObfuscationMode == ToolObfuscationAlways {
@@ -434,7 +458,7 @@ func setChatHeaders(headers map[string][]string) {
 	headers["X-Stainless-Retry-Count"] = []string{"0"}
 	headers["X-Stainless-Timeout"] = []string{"1200"}
 	headers["X-Stainless-Lang"] = []string{"js"}
-	headers["X-Stainless-Package-Version"] = []string{"6.25.0"}
+	headers["X-Stainless-Package-Version"] = []string{stainlessPackageVersion}
 	headers["X-Stainless-Runtime"] = []string{"node"}
 	headers["X-Stainless-Runtime-Version"] = []string{"v22.21.1"}
 	var osName string

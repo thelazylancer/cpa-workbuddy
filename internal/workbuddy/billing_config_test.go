@@ -372,7 +372,7 @@ func TestCNIntlCheckinAndQuotaRPC(t *testing.T) {
 		if checkinPath {
 			switch {
 			case cn:
-				if ua != "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0" {
+				if ua != "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0" {
 					t.Fatalf("CN check-in user agent = %q", ua)
 				}
 				if strings.HasSuffix(req.URL, "/checkin-activity-status") {
@@ -381,7 +381,7 @@ func TestCNIntlCheckinAndQuotaRPC(t *testing.T) {
 					cnClaim = true
 				}
 			case intl:
-				if !strings.Contains(ua, "WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5") || !strings.Contains(ua, "Chrome/138.0.7204.251 Electron/37.10.3") {
+				if !strings.Contains(ua, "WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4") || !strings.Contains(ua, "Chrome/138.0.7204.251 Electron/37.10.3") {
 					t.Fatalf("international check-in user agent = %q", ua)
 				}
 				if strings.HasSuffix(req.URL, "/checkin-activity-status") {

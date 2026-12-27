@@ -2,15 +2,83 @@ package workbuddy
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"sort"
 	"strconv"
 	"strings"
 )
 
+// repairMissingToolCallIDs deterministically synthesizes missing/empty
+// tool_calls[].id values and pairs matching trailing tool messages that lack
+// tool_call_id. Deterministic hashing preserves prompt cache prefixes.
+func repairMissingToolCallIDs(messages []chatMessage) error {
+	var pending []string
+	for msgIdx, message := range messages {
+		if message.role == "assistant" {
+			raw := message.fields["tool_calls"]
+			if !nonemptyChatValue(raw) {
+				continue
+			}
+			var calls []map[string]json.RawMessage
+			if json.Unmarshal(raw, &calls) != nil {
+				continue
+			}
+			changed := false
+			for callIdx, call := range calls {
+				existing := strings.TrimSpace(compatibilityString(call["id"]))
+				if existing != "" {
+					continue
+				}
+				var fnName, fnArgs string
+				var fn map[string]json.RawMessage
+				if json.Unmarshal(call["function"], &fn) == nil && fn != nil {
+					fnName = compatibilityString(fn["name"])
+					fnArgs = compatibilityString(fn["arguments"])
+				}
+				seed := strconv.Itoa(msgIdx) + "." + strconv.Itoa(callIdx) + "\x00" + fnName + "\x00" + fnArgs
+				sum := sha256.Sum256([]byte(seed))
+				synth := "call_" + hex.EncodeToString(sum[:12])
+				encoded, err := json.Marshal(synth)
+				if err != nil {
+					return failure("invalid_request", "cannot encode synthetic tool call ID", 400)
+				}
+				call["id"] = encoded
+				pending = append(pending, synth)
+				changed = true
+			}
+			if changed {
+				encoded, err := json.Marshal(calls)
+				if err != nil {
+					return failure("invalid_request", "cannot encode repaired tool calls", 400)
+				}
+				message.fields["tool_calls"] = encoded
+			}
+			continue
+		}
+		if message.role == "tool" {
+			existing := strings.TrimSpace(compatibilityString(message.fields["tool_call_id"]))
+			if existing == "" && len(pending) > 0 {
+				synth := pending[0]
+				pending = pending[1:]
+				encoded, err := json.Marshal(synth)
+				if err != nil {
+					return failure("invalid_request", "cannot encode synthetic tool_call_id", 400)
+				}
+				message.fields["tool_call_id"] = encoded
+			}
+		}
+	}
+	return nil
+}
+
 // fitChatTools keeps a request-local reversible namespace. Valid client names
 // reserve their spelling before other names are assigned, independently of order.
 func fitChatTools(body map[string]json.RawMessage, messages []chatMessage) (map[string]string, error) {
+	if err := repairMissingToolCallIDs(messages); err != nil {
+		return nil, err
+	}
 	invalid := func() error { return failure("invalid_request", "invalid Chat function tools or tool selection", 400) }
 	var selection string
 	functionChoice := false

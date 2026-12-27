@@ -26,6 +26,30 @@ var compatibilityFlagged = []struct {
 	{regexp.MustCompile(`(?i)Main branch \(you will usually use this for PRs\)`), "Main branch (usually the base for PRs)"},
 	{regexp.MustCompile(`(?i)You are an AI agent powered by DeepSeek Harness\.?`), "You are an AI agent, powered by DeepSeek Harness."},
 	{regexp.MustCompile(`(?i)Web GUI whose URL the runtime context names\.\s+When the user refers`), "Web GUI whose URL the runtime context names. The interface, when the user refers"},
+	{regexp.MustCompile(`(?i)Tokens prefixed with @`), "Tokens prefixed with the at-sign"},
+	{regexp.MustCompile(`(?i)Sisyphus-Junior\s*-\s*Focused executor from OhMyOpenCode`), "Focused coding sub-agent"},
+}
+
+var (
+	compatibilityWorkspaceRootRE = regexp.MustCompile(`(?i)\bworkspace root\b`)
+	compatibilityBare11128RE     = regexp.MustCompile(`\b11128\b`)
+	modelIdentityTagRE           = regexp.MustCompile(`(?is)<model_identity>.*?</model_identity>`)
+	modelIdentitySelfRE          = regexp.MustCompile(`(?i)\bwhen asked about your [^.\n]{0,40}\bidentity\b[^.\n]*\bidentify yourself as [^.\n]*\.?`)
+)
+
+func compatibilitySystemOnly(text string) string {
+	text = compatibilityWorkspaceRootRE.ReplaceAllString(text, "root of the workspace")
+	text = compatibilityBare11128RE.ReplaceAllString(text, "11-128")
+	return text
+}
+
+func scrubModelIdentityLeak(text string) string {
+	if !strings.Contains(strings.ToLower(text), "model_identity") && !strings.Contains(strings.ToLower(text), "identify yourself as") {
+		return text
+	}
+	text = modelIdentityTagRE.ReplaceAllString(text, "")
+	text = modelIdentitySelfRE.ReplaceAllString(text, "")
+	return text
 }
 
 var compatibilityCodex = regexp.MustCompile(`(?i)Codex CLI is an open source project led by OpenAI\.`)
@@ -278,12 +302,33 @@ func normalizeHarnessBody(body map[string]json.RawMessage, nativeMessages bool) 
 		if role != "tool" {
 			var hidden bool
 			content, hidden, err = compatibilityText(content, func(text string) string {
-				return compatibilityDsh(text, role != "system" && role != "developer")
+				out := compatibilityDsh(text, role != "system" && role != "developer")
+				if role == "system" || role == "developer" {
+					out = compatibilitySystemOnly(out)
+				}
+				if role == "assistant" {
+					out = scrubModelIdentityLeak(out)
+				}
+				return out
 			}, true, false)
 			if err != nil {
 				return err
 			}
 			mine = mine || hidden
+		}
+		if role == "assistant" {
+			for _, rKey := range []string{"reasoning", "reasoning_content"} {
+				if rawR, exists := message[rKey]; exists && len(bytes.TrimSpace(rawR)) > 0 && bytes.TrimSpace(rawR)[0] == '"' {
+					orig := compatibilityString(rawR)
+					scrubbed := scrubModelIdentityLeak(orig)
+					if scrubbed != orig {
+						if err := compatibilitySet(message, rKey, scrubbed); err != nil {
+							return err
+						}
+						mine = true
+					}
+				}
+			}
 		}
 		if mine {
 			message["content"] = content
@@ -363,7 +408,7 @@ func compatibilityDescriptions(raw json.RawMessage, depth int) (json.RawMessage,
 		for key, item := range fields {
 			if key == "description" && len(bytes.TrimSpace(item)) > 0 && bytes.TrimSpace(item)[0] == '"' {
 				text := compatibilityString(item)
-				next := compatibilityDsh(text, false)
+				next := compatibilityUnflag(compatibilityDsh(text, false))
 				if next != text {
 					if err := compatibilitySet(fields, key, next); err != nil {
 						return nil, false, err

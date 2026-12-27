@@ -62,10 +62,10 @@ func TestChatCapabilityImagesFollowAccountAndSite(t *testing.T) {
 			}
 			if site == "workbuddy" {
 				executeRequestProtocol(t, s, requestProtocolInput(auth, prefix+"glm-5.3", payload))
-			}
-			glm54Body := requestProtocolBody(t, executeRequestProtocol(t, s, requestProtocolInput(auth, prefix+"glm-5.4", payload)))
-			if len(glm54Body) == 0 {
-				t.Fatal("glm-5.4 image execution produced empty body")
+				glm54Body := requestProtocolBody(t, executeRequestProtocol(t, s, requestProtocolInput(auth, prefix+"glm-5.4", payload)))
+				if len(glm54Body) == 0 {
+					t.Fatal("glm-5.4 image execution produced empty body")
+				}
 			}
 			textOnly, _ := discoverChatCapabilities(t, site, "text", `{"agents":[{"name":"cli","models":["common"]}],"models":[{"id":"common","supportsImages":false}]}`)
 			for _, tc := range []struct {
@@ -174,7 +174,10 @@ func TestChatCapabilityModelPublicationMatchesExecutableRoutes(t *testing.T) {
 			if site == "workbuddy-ai" && strings.HasSuffix(model.ID, "glm-5.3") && !reflect.DeepEqual(model.SupportedInputModalities, []string{"text"}) {
 				t.Fatal("international GLM-5.3 advertised images")
 			}
-			if strings.HasSuffix(model.ID, "glm-5.4") && !reflect.DeepEqual(model.SupportedInputModalities, []string{"text", "image"}) {
+			if site == "workbuddy-ai" && strings.HasSuffix(model.ID, "glm-5.4") && !reflect.DeepEqual(model.SupportedInputModalities, []string{"text"}) {
+				t.Fatalf("workbuddy-ai glm-5.4 modalities=%v, want [text]", model.SupportedInputModalities)
+			}
+			if site == "workbuddy" && strings.HasSuffix(model.ID, "glm-5.4") && !reflect.DeepEqual(model.SupportedInputModalities, []string{"text", "image"}) {
 				t.Fatalf("glm-5.4 modalities=%v, want [text image]", model.SupportedInputModalities)
 			}
 			if strings.HasSuffix(model.ID, "locked") && (model.Thinking == nil || model.Thinking.ZeroAllowed || !reflect.DeepEqual(model.Thinking.Levels, []string{"high"})) {

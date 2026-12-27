@@ -19,6 +19,8 @@ import (
 const (
 	checkinStatusPath        = "/v2/billing/meter/checkin-activity-status"
 	dailyCheckinPath         = "/v2/billing/meter/daily-checkin"
+	intlCheckinStatusAltPath = "/billing/meter/checkin-activity-status"
+	intlDailyCheckinAltPath  = "/billing/meter/daily-checkin"
 	resourceSummaryPath      = "/billing/meter/get-user-resource-summary"
 	resourcePaidPackagesPath = "/billing/meter/get-user-resource-paid-packages"
 	resourceFreePackagesPath = "/billing/meter/get-user-resource-free-packages"
@@ -121,16 +123,17 @@ type QuotaSnapshot struct {
 
 // DailyActionResult captures the result of a daily check-in probe or claim.
 type DailyActionResult struct {
-	AuthIndex   string    `json:"auth_index"`
-	AuthID      string    `json:"auth_id"`
-	Label       string    `json:"label,omitempty"`
-	Site        string    `json:"site"`
-	Kind        string    `json:"kind"`    // checkin
-	Outcome     string    `json:"outcome"` // claimed | done | pending | inactive | ineligible | failed
-	Credit      float64   `json:"credit,omitempty"`
-	StreakDays  int       `json:"streak_days,omitempty"`
-	Message     string    `json:"message,omitempty"`
-	PerformedAt time.Time `json:"performed_at"`
+	AuthIndex     string    `json:"auth_index"`
+	AuthID        string    `json:"auth_id"`
+	Label         string    `json:"label,omitempty"`
+	Site          string    `json:"site"`
+	Kind          string    `json:"kind"`    // checkin
+	Outcome       string    `json:"outcome"` // claimed | done | pending | inactive | ineligible | failed
+	Credit        float64   `json:"credit,omitempty"`
+	StreakDays    int       `json:"streak_days,omitempty"`
+	Message       string    `json:"message,omitempty"`
+	GrowthSummary string    `json:"growth_summary,omitempty"`
+	PerformedAt   time.Time `json:"performed_at"`
 }
 
 // AccountBillingSnapshot caches the latest quota and daily action status for one credential.
@@ -229,6 +232,7 @@ type apiCallError struct {
 	message      string
 	invalidToken bool
 	unreadable   bool
+	restricted   bool
 }
 
 func (e *apiCallError) Error() string {
@@ -835,19 +839,30 @@ func (s *Service) ProbeAccountDailyStatus(ctx context.Context, callbackID string
 
 // RunAccountCheckin executes daily check-in for a domestic or international WorkBuddy credential.
 func (s *Service) RunAccountCheckin(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), authIndex string) (DailyActionResult, error) {
+	return s.RunAccountCheckinWithGrowth(ctx, callbackID, call, authIndex, false)
+}
+
+func (s *Service) RunAccountCheckinWithGrowth(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), authIndex string, includeGrowth bool) (DailyActionResult, error) {
 	rec, err := s.resolveAuthRecord(ctx, callbackID, call, authIndex, nil)
 	if err != nil {
 		return DailyActionResult{}, err
 	}
-	return s.runAccountCheckinRecord(ctx, callbackID, call, rec), nil
+	return s.runAccountCheckinRecordWithGrowth(ctx, callbackID, call, rec, includeGrowth), nil
 }
 
 func (s *Service) runAccountCheckinRecord(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord) DailyActionResult {
+	return s.runAccountCheckinRecordWithGrowth(ctx, callbackID, call, rec, false)
+}
+
+func (s *Service) runAccountCheckinRecordWithGrowth(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord, includeGrowth bool) DailyActionResult {
 	mu := s.accountLock(rec.AuthIndex)
 	mu.Lock()
 	defer mu.Unlock()
 
 	res, nextRec := s.executeCheckin(ctx, callbackID, call, rec)
+	if (includeGrowth || s.Config().GrowthTasksEnabled) && res.Outcome != "failed" && !strings.Contains(res.Message, "11140") && nextRec.Stored.EnterpriseID == "" {
+		res.GrowthSummary = s.runSafeGrowthTasks(ctx, callbackID, call, nextRec)
+	}
 	s.cacheDailyStatus(accountBillingKey(nextRec.Auth.ID, nextRec.AuthIndex), res)
 	if res.Outcome == "claimed" || res.Outcome == "done" {
 		if snap, _, qErr := s.fetchQuotaWithRefresh(ctx, callbackID, call, nextRec); qErr == nil {
@@ -883,15 +898,20 @@ func (s *Service) probeCheckin(ctx context.Context, callbackID string, call func
 		PerformedAt: now,
 	}
 	var st checkinStatusDTO
-	_, err := callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodPost, checkinStatusPath, []byte("{}"), &st)
-	if err != nil && isAPIUnauthorized(err) {
+	_, err := s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, checkinStatusPath, []byte("{}"), &st)
+	if err != nil && rec.Site.id == "workbuddy-ai" {
+		if apiErr, ok := err.(*apiCallError); ok && apiErr.status == http.StatusNotFound {
+			_, err = s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, intlCheckinStatusAltPath, []byte("{}"), &st)
+		}
+	}
+	if err != nil && isAPIUnauthorized(err) && (s.gateway401 == nil || s.gateway401.claim(rec.Auth.ID, time.Now())) {
 		if refreshed, rErr := s.refreshAndSaveRecord(ctx, callbackID, call, rec); rErr == nil {
 			rec = refreshed
-			_, err = callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodPost, checkinStatusPath, []byte("{}"), &st)
+			_, err = s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, checkinStatusPath, []byte("{}"), &st)
 		}
 	}
 	if err != nil {
-		if apiErr, ok := err.(*apiCallError); ok && (apiErr.code == 1001 || apiErr.code == 10001) {
+		if apiErr, ok := err.(*apiCallError); ok && (apiErr.code == 1001 || apiErr.code == 10001 || apiErr.code == 14001) {
 			res.Outcome = "done"
 			res.Message = "今日已签到"
 			return res, rec, nil
@@ -935,7 +955,12 @@ func (s *Service) executeCheckin(ctx context.Context, callbackID string, call fu
 	const maxAttempts = 3
 	for attempt := range maxAttempts {
 		var got checkinResultDTO
-		_, err := callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodPost, dailyCheckinPath, []byte("{}"), &got)
+		_, err := s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, dailyCheckinPath, []byte("{}"), &got)
+		if err != nil && rec.Site.id == "workbuddy-ai" {
+			if apiErr, ok := err.(*apiCallError); ok && apiErr.status == http.StatusNotFound {
+				_, err = s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, intlDailyCheckinAltPath, []byte("{}"), &got)
+			}
+		}
 		if err == nil {
 			res.Outcome = "claimed"
 			res.Credit = float64(got.Credit)
@@ -959,8 +984,35 @@ func (s *Service) executeCheckin(ctx context.Context, callbackID string, call fu
 			return res, rec
 		}
 
+		if apiErr.code == 11140 || apiErr.restricted {
+			s.noteSiteRestriction(rec.Site.id, rec.Auth.ID, call, callbackID)
+			res.Outcome = "failed"
+			res.Message = "账号遇到 11140 风控，已停止签到"
+			res.PerformedAt = time.Now().UTC()
+			return res, rec
+		}
+
+		// Concurrency edge case: 429 + code 10001 ("请求处理中") -> wait 3s and re-probe status.
+		if apiErr.status == http.StatusTooManyRequests && (apiErr.code == 10001 || strings.Contains(apiErr.message, "请求处理中")) {
+			wait := 3 * time.Second
+			if testing.Testing() {
+				wait = 10 * time.Millisecond
+			}
+			if sleepCtx(ctx, wait) == nil {
+				if probed, nextRec, probeErr := s.probeCheckin(ctx, callbackID, call, rec); probeErr == nil {
+					if probed.Outcome == "done" {
+						return probed, nextRec
+					}
+					rec = nextRec
+					if attempt+1 < maxAttempts {
+						continue
+					}
+				}
+			}
+		}
+
 		switch apiErr.code {
-		case 1001, 10001:
+		case 1001, 10001, 14001:
 			res.Outcome = "done"
 			res.Message = "今日已签到"
 			res.PerformedAt = time.Now().UTC()
@@ -1021,6 +1073,10 @@ func (s *Service) executeCheckin(ctx context.Context, callbackID string, call fu
 // RunAllDailyActions executes daily check-in across enabled WorkBuddy credentials.
 // siteFilter limits execution to one site ("workbuddy" or "workbuddy-ai"); empty means all.
 func (s *Service) RunAllDailyActions(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), siteFilter string) ([]DailyActionResult, error) {
+	return s.RunAllDailyActionsWithGrowth(ctx, callbackID, call, siteFilter, false)
+}
+
+func (s *Service) RunAllDailyActionsWithGrowth(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), siteFilter string, includeGrowth bool) ([]DailyActionResult, error) {
 	if siteFilter != "" {
 		if _, ok := selectSite(siteFilter); !ok {
 			return nil, failure("invalid_request", "site must be workbuddy or workbuddy-ai", 400)
@@ -1054,7 +1110,7 @@ func (s *Service) RunAllDailyActions(ctx context.Context, callbackID string, cal
 			results = append(results, dailyActionLoadFailure(entry, err))
 			continue
 		}
-		results = append(results, s.runAccountCheckinRecord(ctx, callbackID, call, rec))
+		results = append(results, s.runAccountCheckinRecordWithGrowth(ctx, callbackID, call, rec, includeGrowth))
 	}
 	return results, nil
 }
@@ -1108,7 +1164,19 @@ func applySiteAPIHeaders(headers map[string][]string, siteID, path string) {
 	}
 }
 
+func (s *Service) callWorkBuddyAPIWithDevice(ctx context.Context, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), method, path string, body []byte, target any) (json.RawMessage, error) {
+	var extra map[string][]string
+	if tok := s.resolveDeviceTokenForSite(rec.Site.id, rec.Stored.UID); tok != "" {
+		extra = map[string][]string{"X-Device-Token": {tok}}
+	}
+	return callWorkBuddyAPIWithHeaders(ctx, rec, callbackID, call, method, path, body, extra, target)
+}
+
 func callWorkBuddyAPI(ctx context.Context, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), method, path string, body []byte, target any) (_ json.RawMessage, resultErr error) {
+	return callWorkBuddyAPIWithHeaders(ctx, rec, callbackID, call, method, path, body, nil, target)
+}
+
+func callWorkBuddyAPIWithHeaders(ctx context.Context, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), method, path string, body []byte, extraHeaders map[string][]string, target any) (_ json.RawMessage, resultErr error) {
 	if ctx.Err() != nil {
 		return nil, failure("request_cancelled", "WorkBuddy request was cancelled", 408)
 	}
@@ -1122,6 +1190,9 @@ func callWorkBuddyAPI(ctx context.Context, rec hostAuthRecord, callbackID string
 	headers["Accept"] = []string{"application/json"}
 	if method != http.MethodGet {
 		headers["Content-Type"] = []string{"application/json"}
+	}
+	for k, v := range extraHeaders {
+		headers[k] = v
 	}
 	applySiteAPIHeaders(headers, rec.Site.id, path)
 	rawReq, err := json.Marshal(hostRequest{
@@ -1184,7 +1255,28 @@ func callWorkBuddyAPI(ctx context.Context, rec hostAuthRecord, callbackID string
 		}
 	}
 	if status >= 500 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests {
-		return nil, &apiCallError{status: status, message: fmt.Sprintf("WorkBuddy upstream HTTP %d", status)}
+		errObj := &apiCallError{status: status, message: fmt.Sprintf("WorkBuddy upstream HTTP %d", status)}
+		var env429 struct {
+			Code    json.RawMessage `json:"code"`
+			Message string          `json:"message"`
+			Msg     string          `json:"msg"`
+		}
+		if len(rawBody) > 0 && json.Unmarshal(rawBody, &env429) == nil {
+			if len(env429.Code) != 0 && string(env429.Code) != "null" {
+				if parsed, err := strconv.Atoi(strings.Trim(string(env429.Code), `"`)); err == nil {
+					errObj.code = parsed
+				}
+			}
+			if m := strings.TrimSpace(env429.Message); m != "" {
+				errObj.message = m
+			} else if m := strings.TrimSpace(env429.Msg); m != "" {
+				errObj.message = m
+			}
+			if errObj.code == 11140 {
+				errObj.restricted = true
+			}
+		}
+		return nil, errObj
 	}
 	if len(rawBody) == 0 {
 		if status < 200 || status >= 300 {
@@ -1220,7 +1312,7 @@ func callWorkBuddyAPI(ctx context.Context, rec hostAuthRecord, callbackID string
 		msg = strings.TrimSpace(wrapped.Msg)
 	}
 	if status < 200 || status >= 300 || code != 0 {
-		return nil, &apiCallError{status: status, code: code, message: msg}
+		return nil, &apiCallError{status: status, code: code, message: msg, restricted: code == 11140}
 	}
 
 	payload := rawBody

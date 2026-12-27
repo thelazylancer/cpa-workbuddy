@@ -68,7 +68,7 @@ func TestMessagesRequestPreservesNativeShapeAndCredentialScope(t *testing.T) {
 	if sent.Headers["Authorization"][0] != "Bearer fixture-browser-access" || sent.Headers["X-Enterprise-Id"][0] != "messages-enterprise" || sent.Headers["Anthropic-Version"][0] != "2023-06-01" || sent.Headers["Anthropic-Beta"][0] != "test-native-beta" {
 		t.Fatal("Messages headers lost credential or client protocol scope")
 	}
-	for name, want := range map[string]string{"X-Agent-Type": "main", "X-Agent-Runtime": "local-agent", "X-Stainless-Retry-Count": "0", "X-Stainless-Timeout": "1200", "X-Stainless-Package-Version": "6.25.0"} {
+	for name, want := range map[string]string{"X-Agent-Type": "main", "X-Agent-Runtime": "local-agent", "X-Stainless-Retry-Count": "0", "X-Stainless-Timeout": "1200", "X-Stainless-Package-Version": "7.39.0"} {
 		if got := sent.Headers[name]; len(got) != 1 || got[0] != want {
 			t.Fatalf("native attribution %s=%v, want %s", name, got, want)
 		}

@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	refreshLead           = 5 * time.Minute
-	refreshResultLifetime = time.Minute
+	refreshLead             = 5 * time.Minute
+	refreshResultLifetime   = time.Minute
+	refreshRateLimitMinWait = 300 * time.Second
+	refreshRateLimitMaxWait = 21600 * time.Second
 )
 
 type refreshRequest struct {
@@ -38,8 +42,9 @@ type tokenRotation struct {
 }
 
 type refreshAccount struct {
-	gate    chan struct{}
-	results map[rotationKey]*tokenRotation
+	gate             chan struct{}
+	results          map[rotationKey]*tokenRotation
+	rateLimitedUntil time.Time
 }
 
 func checkedAuth(id, authProvider string, raw []byte, metadata map[string]any) (AuthData, error) {
@@ -97,7 +102,13 @@ func refreshFailure(err error) error {
 			return failure("refresh_timeout", "WorkBuddy token refresh timed out", 504)
 		}
 		if detail.status == 429 {
-			return failure("refresh_rate_limited", "WorkBuddy token refresh was rate limited", 429)
+			errOut := &Error{
+				Code:       "refresh_rate_limited",
+				Message:    "WorkBuddy token refresh was rate limited",
+				HTTPStatus: 429,
+				RetryAfter: formatClampedRefreshRetryAfter(detail.retryAfter),
+			}
+			return errOut
 		}
 		if detail.status >= 400 && detail.status < 500 {
 			return failure("refresh_failed", "WorkBuddy token refresh was refused", detail.status)
@@ -192,6 +203,16 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 		nextAuth, err := rotatedAuth(auth, cached.next)
 		return nextAuth, ModelResponse{}, false, err
 	}
+	if !account.rateLimitedUntil.IsZero() && time.Now().Before(account.rateLimitedUntil) {
+		rem := time.Until(account.rateLimitedUntil)
+		secs := max(int64(1), int64((rem+time.Second-1)/time.Second))
+		return AuthData{}, ModelResponse{}, false, &Error{
+			Code:       "refresh_rate_limited",
+			Message:    "WorkBuddy token refresh is backing off after rate limit",
+			HTTPStatus: 429,
+			RetryAfter: strconv.FormatInt(secs, 10),
+		}
+	}
 	if stored.RefreshToken == "" {
 		return AuthData{}, ModelResponse{}, false, failure("refresh_unavailable", "WorkBuddy credentials have no refresh token; sign in again", 401)
 	}
@@ -209,10 +230,39 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 	delete(headers, "Authorization")
 	headers["X-Refresh-Token"] = []string{stored.RefreshToken}
 	headers["X-Auth-Refresh-Source"] = []string{"plugin"}
+	if tok := s.resolveDeviceTokenForSite(chosen.id, stored.UID); tok != "" {
+		headers["X-Device-Token"] = []string{tok}
+	}
 	var token tokenData
 	if err := request(ctx, chosen, callbackID, call, "POST", "/v2/plugin/auth/token/refresh", headers, []byte("{}"), &token); err != nil {
-		return AuthData{}, ModelResponse{}, false, refreshFailure(err)
+		if detail, ok := errors.AsType[*upstreamError](err); ok {
+			if detail.status == 429 && detail.retryAfter != "" {
+				wait := clampRefreshRateLimitWait(detail.retryAfter)
+				account.rateLimitedUntil = time.Now().Add(wait)
+			} else if detail.code == 12153 || detail.authReason == "invalid_grant" || detail.authReason == "revoked" {
+				if adoptedAuth, adoptedCred, ok := s.tryAdoptRotatedFromHost(auth, stored, call); ok {
+					if adoptedCred.ExpiresAt.After(time.Now().Add(refreshLead)) && adoptedCred.AccessToken != stored.AccessToken {
+						account.results[key] = &tokenRotation{sourceAccess: stored.AccessToken, next: adoptedCred, at: time.Now()}
+						return adoptedAuth, ModelResponse{}, false, nil
+					}
+					if adoptedCred.RefreshToken != "" && adoptedCred.RefreshToken != stored.RefreshToken {
+						headers["X-Refresh-Token"] = []string{adoptedCred.RefreshToken}
+						token = tokenData{}
+						if retryErr := request(ctx, chosen, callbackID, call, "POST", "/v2/plugin/auth/token/refresh", headers, []byte("{}"), &token); retryErr == nil && token.valid() {
+							stored = adoptedCred
+							err = nil
+						} else if retryErr != nil {
+							err = retryErr
+						}
+					}
+				}
+			}
+		}
+		if err != nil {
+			return AuthData{}, ModelResponse{}, false, refreshFailure(err)
+		}
 	}
+	account.rateLimitedUntil = time.Time{}
 	if !token.valid() {
 		return AuthData{}, ModelResponse{}, false, failure("invalid_refresh_response", "WorkBuddy returned invalid renewed credentials", 502)
 	}
@@ -262,6 +312,64 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 		return nextAuth, resp, true, discErr
 	}
 	return nextAuth, resp, captureDiscovery, nil
+}
+
+func clampRefreshRateLimitWait(retryAfter string) time.Duration {
+	if retryAfter != "" {
+		if secs, err := strconv.ParseInt(strings.TrimSpace(retryAfter), 10, 64); err == nil && secs > 0 {
+			d := time.Duration(secs) * time.Second
+			if d < refreshRateLimitMinWait {
+				return refreshRateLimitMinWait
+			}
+			if d > refreshRateLimitMaxWait {
+				return refreshRateLimitMaxWait
+			}
+			return d
+		}
+		if when, err := http.ParseTime(retryAfter); err == nil {
+			d := time.Until(when)
+			if d < refreshRateLimitMinWait {
+				return refreshRateLimitMinWait
+			}
+			if d > refreshRateLimitMaxWait {
+				return refreshRateLimitMaxWait
+			}
+			return d
+		}
+	}
+	return refreshRateLimitMinWait
+}
+
+func formatClampedRefreshRetryAfter(retryAfter string) string {
+	d := clampRefreshRateLimitWait(retryAfter)
+	return strconv.FormatInt(int64(d/time.Second), 10)
+}
+
+func (s *Service) tryAdoptRotatedFromHost(auth AuthData, current credential, call func(string, []byte) ([]byte, error)) (AuthData, credential, bool) {
+	if call == nil {
+		call = s.currentHostCall()
+	}
+	if call == nil {
+		return AuthData{}, credential{}, false
+	}
+	entries, err := hostAuthList(call)
+	if err != nil {
+		return AuthData{}, credential{}, false
+	}
+	for _, entry := range entries {
+		if entry.ID != auth.ID || entry.AuthIndex == "" {
+			continue
+		}
+		rec, err := hostAuthGet(call, entry.AuthIndex)
+		if err != nil {
+			return AuthData{}, credential{}, false
+		}
+		if rec.Stored.RefreshToken != "" && rec.Stored.RefreshToken != current.RefreshToken {
+			return rec.Auth, rec.Stored, true
+		}
+		return AuthData{}, credential{}, false
+	}
+	return AuthData{}, credential{}, false
 }
 
 func (s *Service) refresh(ctx context.Context, raw []byte, call func(string, []byte) ([]byte, error)) (RefreshResponse, error) {

@@ -77,6 +77,9 @@ func TestRefreshUnavailableCredentialsReturnUnauthorizedWithoutNetwork(t *testin
 		t.Run(mode, func(t *testing.T) {
 			s := workbuddy.New()
 			defer s.Close()
+			if err := s.Reconfigure([]byte("cn_backup_origin_enabled: false\n")); err != nil {
+				t.Fatal(err)
+			}
 			auth := refreshIdentity(t, "workbuddy", "", time.Hour)
 			want := "refresh_unavailable"
 			if mode == "missing" {
@@ -135,6 +138,9 @@ func TestChatRejectionReturnsToManagerWithoutPluginRefresh(t *testing.T) {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			s := workbuddy.New()
 			defer s.Close()
+			if err := s.Reconfigure([]byte("cn_backup_origin_enabled: false\n")); err != nil {
+				t.Fatal(err)
+			}
 			auth := refreshIdentity(t, "workbuddy", "", time.Hour)
 			h := newRotationHost(t, auth)
 			call := func(method string, raw []byte) ([]byte, error) {

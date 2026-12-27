@@ -7,7 +7,9 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"strings"
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -149,6 +151,13 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 		}
 		return nil, breakerErr
 	}
+	reqSiteID, reqRestrictionSig := s.restrictionKeyForRequest(req)
+	if waveErr := s.checkRestrictionGuards(reqSiteID, reqRestrictionSig); waveErr != nil {
+		if isTitle && titleMode == TitleInterceptFallback && shouldFallbackTitleError(waveErr) {
+			return respondSynthesizedTitle(req, streaming, call, synthesizeTitleText(titlePayload))
+		}
+		return nil, waveErr
+	}
 	if candidates, primaryModel, ok := s.fallbackCandidates(req); ok {
 		resp, err := s.executeWithFallback(ctx, req, streaming, call, candidates, primaryModel)
 		if err != nil && isTitle && titleMode == TitleInterceptFallback && shouldFallbackTitleError(err) {
@@ -195,11 +204,19 @@ func (s *Service) effectiveFirstEventTimeout(allowAdvance bool) time.Duration {
 
 func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, streaming bool, call func(string, []byte) ([]byte, error), prepared preparedChat, finish func(), allowAdvance, hasRemainingFree bool) (any, error, bool) {
 	signatureCorrected := false
-	const maxChatAttempts = 5
+	queueRetried := false
+	consoleRetried := false
+	triedOrigins := make(map[string]bool)
+	reqSiteID, reqRestrictionSig := s.restrictionKeyForRequest(req)
+	const maxChatAttempts = 6
 	firstEventTimeout := s.effectiveFirstEventTimeout(allowAdvance)
 	resumeEnabled := s.Config().StreamResumeEnabled && streaming && !prepared.messages && prepared.translation == nil && catalogModelIsFree(prepared.catalog)
 
 	for range maxChatAttempts {
+		curOrigin := extractURLOrigin(prepared.request.URL)
+		if curOrigin != "" {
+			triedOrigins[curOrigin] = true
+		}
 		var opened struct {
 			StatusCode int                 `json:"status_code"`
 			Headers    map[string][]string `json:"headers"`
@@ -263,7 +280,7 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 			closeErr := cleanup()
 			if readErr != nil {
 				httpErr := chatHTTPFailure(opened.StatusCode, opened.Headers, body)
-				s.handleTerminalUpstreamError(req, httpErr, call)
+				s.handleTerminalUpstreamErrorWithSig(req, reqSiteID, reqRestrictionSig, httpErr, call)
 				if allowAdvance && shouldAdvanceFallback(httpErr, hasRemainingFree) {
 					return nil, errors.Join(httpErr, readErr, closeErr), true
 				}
@@ -271,6 +288,22 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 			}
 			if closeErr != nil {
 				lease.reportCleanup("upstream", closeErr)
+			}
+			// Gzip plain-body fallback when upstream cannot parse compressed payload.
+			if !prepared.messages && !prepared.disableGzip && isGzipFallbackTrigger(opened.StatusCode, body) {
+				prepared.disableGzip = true
+				if err := prepared.encodeBody(); err != nil {
+					return nil, errors.Join(err, closeErr), false
+				}
+				continue
+			}
+			// CN multi-origin failover on transient gateway statuses (408/502/503/504).
+			if !prepared.messages && reqSiteID == "workbuddy" && s.Config().CNBackupOriginEnabled && isOriginFailoverStatus(opened.StatusCode) {
+				s.recordOriginFailure(curOrigin)
+				if nextOrigin := s.pickCNChatOrigin(triedOrigins); nextOrigin != "" && !triedOrigins[nextOrigin] {
+					prepared.request.URL = replaceURLOrigin(prepared.request.URL, nextOrigin)
+					continue
+				}
 			}
 			if prepared.messages && !signatureCorrected && messagesSignatureRejected(body) {
 				rewritten, changed, err := dropMessagesThinking(prepared.request.Body, true)
@@ -298,12 +331,35 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 				}
 				continue
 			}
+			// Intl /console/chat/completions fallback on confirmed 11128 channel check.
+			if !prepared.messages && !consoleRetried && reqSiteID == "workbuddy-ai" &&
+				isConfirmedChannelCheck(opened.StatusCode, body) &&
+				strings.Contains(prepared.request.URL, "/v2/chat/completions") {
+				consoleRetried = true
+				s.noteIntlConsoleFallback(req.AuthID)
+				prepared.request.URL = strings.Replace(prepared.request.URL, "/v2/chat/completions", "/console/chat/completions", 1)
+				continue
+			}
 			httpErr := chatHTTPFailure(opened.StatusCode, opened.Headers, body)
-			s.handleTerminalUpstreamError(req, httpErr, call)
+			// Single short retry for capacity queue waiting in non-fallback mode.
+			if !allowAdvance && !queueRetried && httpErr.Code == "upstream_queue_waiting" && (httpErr.UpstreamCode == "6020" || httpErr.UpstreamCode == "queue_waiting") {
+				queueRetried = true
+				delay := 1 * time.Second
+				if testing.Testing() {
+					delay = 10 * time.Millisecond
+				}
+				if sleepCtx(ctx, delay) == nil {
+					continue
+				}
+			}
+			s.handleTerminalUpstreamErrorWithSig(req, reqSiteID, reqRestrictionSig, httpErr, call)
 			if allowAdvance && shouldAdvanceFallback(httpErr, hasRemainingFree) {
 				return nil, errors.Join(httpErr, closeErr), true
 			}
 			return nil, errors.Join(s.noteModelCooldown(req.AuthID, req.Model, httpErr), closeErr), false
+		}
+		if curOrigin != "" && reqSiteID == "workbuddy" {
+			s.recordOriginSuccess(curOrigin)
 		}
 		if ctx.Err() != nil {
 			closeErr := cleanup()
@@ -318,7 +374,7 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 				if closeErr != nil {
 					lease.reportCleanup("upstream", closeErr)
 				}
-				s.handleTerminalUpstreamError(req, preErr, call)
+				s.handleTerminalUpstreamErrorWithSig(req, reqSiteID, reqRestrictionSig, preErr, call)
 				if allowAdvance && shouldAdvanceFallback(preErr, hasRemainingFree) {
 					return nil, errors.Join(preErr, closeErr), true
 				}
@@ -344,6 +400,9 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 			siteID = "workbuddy"
 		}
 		factor := s.lookupModelCreditFactor(siteID, prepared.upstreamModel)
+		if factor <= 0 && prepared.catalog != nil && prepared.catalog.CreditRate != nil && *prepared.catalog.CreditRate > 0 {
+			factor = *prepared.catalog.CreditRate
+		}
 		if !streaming {
 			payload, parseErr := prepared.consume(read, nil)
 			closeErr := cleanup()
@@ -357,7 +416,11 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 			tokUsage, _ := extractTokenUsageFromPayload(payload)
 			estCredits := 0.0
 			if status == "success" {
-				estCredits = factor
+				if tokUsage.UpstreamCredit > 0 {
+					estCredits = tokUsage.UpstreamCredit
+				} else {
+					estCredits = factor
+				}
 				if estCredits > 0 {
 					s.deductCachedCredits(req.AuthID, estCredits)
 				}
@@ -414,6 +477,9 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 			status := "success"
 			var errText string
 			estCredits := factor
+			if streamUsage.UpstreamCredit > 0 {
+				estCredits = streamUsage.UpstreamCredit
+			}
 			if streamErr != nil {
 				status = "error"
 				errText = streamErr.Error()
@@ -446,8 +512,16 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 }
 
 func (s *Service) handleTerminalUpstreamError(req executorRequest, httpErr *Error, call func(string, []byte) ([]byte, error)) {
+	siteID, reqSig := s.restrictionKeyForRequest(req)
+	s.handleTerminalUpstreamErrorWithSig(req, siteID, reqSig, httpErr, call)
+}
+
+func (s *Service) handleTerminalUpstreamErrorWithSig(req executorRequest, siteID, reqSig string, httpErr *Error, call func(string, []byte) ([]byte, error)) {
 	if httpErr == nil {
 		return
+	}
+	if httpErr.Code == "account_restricted" || httpErr.UpstreamCode == "11140" {
+		s.noteAccountRestricted(siteID, req.AuthID, reqSig, call, req.HostCallbackID)
 	}
 	if httpErr.UpstreamCode == "14018" || httpErr.Code == "credit_package_exhausted" {
 		s.markCachedCreditsExhausted(req.AuthID)

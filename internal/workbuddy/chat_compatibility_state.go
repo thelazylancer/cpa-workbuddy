@@ -210,10 +210,12 @@ func (prepared *preparedChat) encodeBody() error {
 	if len(payload) > maxChatPayload {
 		return failure("request_too_large", "normalized WorkBuddy payload exceeds the 32 MiB limit", 413)
 	}
-	if prepared.messages {
+	if prepared.messages || prepared.disableGzip {
+		delete(prepared.request.Headers, "Content-Encoding")
 		prepared.request.Body = payload
 		return nil
 	}
+	prepared.request.Headers["Content-Encoding"] = []string{"gzip"}
 	var compressed bytes.Buffer
 	writer := gzip.NewWriter(&compressed)
 	if _, err := writer.Write(payload); err != nil {

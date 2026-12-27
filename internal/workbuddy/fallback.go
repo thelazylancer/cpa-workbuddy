@@ -379,7 +379,12 @@ func (s *Service) recordUpstreamSuccess(authID, upstreamModel string) {
 }
 
 func (s *Service) recordUpstreamCooldown(authID, upstreamModel string, err *Error) {
-	if s == nil || err == nil || strings.TrimSpace(authID) == "" || strings.TrimSpace(upstreamModel) == "" {
+	if s == nil || err == nil || err.NoRetry || strings.TrimSpace(authID) == "" || strings.TrimSpace(upstreamModel) == "" {
+		return
+	}
+	switch err.Code {
+	case "upstream_queue_waiting", "tool_schema_invalid", "model_param_invalid",
+		"invalid_image_data", "tool_sequence_mismatch", "reasoning_effort_required", "empty_content":
 		return
 	}
 	now := time.Now()
@@ -397,6 +402,15 @@ func (s *Service) recordUpstreamCooldown(authID, upstreamModel string, err *Erro
 	case err.UpstreamCode == "14018" || err.Code == "credit_package_exhausted":
 		resetAt = now.Add(paidExhaustedCooldown)
 		s.upstreamStrikes[key] = 0
+	case err.UpstreamCode == "11102" || err.Code == "model_not_found":
+		// Short negative TTL (2m -> 4m -> 8m -> 10m cap) to avoid locking healthy pools.
+		strikes := s.upstreamStrikes[key]
+		s.upstreamStrikes[key] = strikes + 1
+		delay := modelNotFoundBaseTTL << min(strikes, 3)
+		if delay > modelNotFoundMaxTTL {
+			delay = modelNotFoundMaxTTL
+		}
+		resetAt = now.Add(delay)
 	default:
 		strikes := s.upstreamStrikes[key]
 		s.upstreamStrikes[key] = strikes + 1
@@ -471,13 +485,15 @@ func hasRemainingFreeCandidate(rest []fallbackCandidate) bool {
 }
 
 func shouldAdvanceFallback(httpErr *Error, hasRemainingFree bool) bool {
-	if httpErr == nil {
+	if httpErr == nil || httpErr.NoRetry {
 		return false
 	}
 	switch httpErr.Code {
-	case "account_restricted", "client_version_rejected", "context_length_exceeded",
+	case "account_restricted", "restriction_wave_paused", "client_version_rejected", "context_length_exceeded",
 		"invalid_request", "unsupported_feature", "request_cancelled",
-		"channel_breaker_open", "thinking_signature_rejected":
+		"channel_breaker_open", "thinking_signature_rejected",
+		"tool_schema_invalid", "model_param_invalid", "invalid_image_data",
+		"tool_sequence_mismatch", "reasoning_effort_required", "empty_content":
 		return false
 	}
 	if httpErr.HTTPStatus == http.StatusUnauthorized || httpErr.UpstreamCode == "11140" || httpErr.UpstreamCode == "10085" {
@@ -498,7 +514,9 @@ func shouldAdvanceFallback(httpErr *Error, hasRemainingFree bool) bool {
 	switch httpErr.Code {
 	case "upstream_unavailable", "upstream_timeout", "first_event_timeout",
 		"upstream_stream_error", "upstream_stream_incomplete", "upstream_stream_failed",
-		"transient_rate_limit", "rate_limit_exceeded":
+		"transient_rate_limit", "rate_limit_exceeded",
+		"upstream_queue_waiting", "model_not_found", "model_account_blocked",
+		"provider_overloaded", "content_filter_refusal":
 		return true
 	}
 	return false

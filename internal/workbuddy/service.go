@@ -15,12 +15,22 @@ import (
 )
 
 const (
-	provider    = "workbuddy"
-	appVersion  = "5.9.3"
-	cliVersion  = "2.165.0"
-	loginWindow = 5 * time.Minute
-	maxSessions = 128
+	provider                = "workbuddy"
+	appVersion              = "5.13.2"
+	globalAppVersion        = "5.13.4"
+	cliVersion              = "2.185.0"
+	linuxCLIVersion         = "2.191.3"
+	stainlessPackageVersion = "7.39.0"
+	loginWindow             = 5 * time.Minute
+	maxSessions             = 128
 )
+
+func defaultAppVersionForSite(siteID string) string {
+	if siteID == "workbuddy-ai" {
+		return globalAppVersion
+	}
+	return appVersion
+}
 
 // Error is safe to return across the plugin RPC boundary.
 type Error struct {
@@ -33,6 +43,7 @@ type Error struct {
 	// across all models (for example account-wide credit exhaustion) instead
 	// of only the requested model. CPA honors it on 429 responses.
 	CredentialScoped bool
+	NoRetry          bool
 	modelResetAt     time.Time
 }
 
@@ -108,41 +119,49 @@ type Service struct {
 	refreshes     map[string]*refreshAccount
 	compatibility chatCompatibility
 
-	cfgMu             sync.RWMutex
-	cfg               PluginConfig
-	configPath        string
-	hostCall          func(string, []byte) ([]byte, error)
-	acctLocks         map[string]*sync.Mutex
-	billingMu         sync.RWMutex
-	billingCache      map[string]AccountBillingSnapshot
-	schedMu           sync.Mutex
-	schedStarted      bool
-	schedWake         chan struct{}
-	schedState        SchedulerStatus
-	schedPath         string
-	usage             *usageTracker
-	cooldownMu        sync.Mutex
-	cooldowns         map[modelCooldownKey]ModelCooldown
-	upstreamCooldowns map[modelCooldownKey]ModelCooldown
-	upstreamStrikes   map[modelCooldownKey]int
-	fallbackSticky    map[modelCooldownKey]fallbackStickyState
-	channelBreaker    map[string]channelBreakerState
-	passiveRefreshAt  map[string]time.Time
-	cooldownsPath     string
-	guardMu           sync.Mutex
-	guardFailures     map[string]time.Time
+	cfgMu                sync.RWMutex
+	cfg                  PluginConfig
+	configPath           string
+	hostCall             func(string, []byte) ([]byte, error)
+	acctLocks            map[string]*sync.Mutex
+	billingMu            sync.RWMutex
+	billingCache         map[string]AccountBillingSnapshot
+	schedMu              sync.Mutex
+	schedStarted         bool
+	schedWake            chan struct{}
+	schedState           SchedulerStatus
+	schedPath            string
+	usage                *usageTracker
+	cooldownMu           sync.Mutex
+	cooldowns            map[modelCooldownKey]ModelCooldown
+	upstreamCooldowns    map[modelCooldownKey]ModelCooldown
+	upstreamStrikes      map[modelCooldownKey]int
+	fallbackSticky       map[modelCooldownKey]fallbackStickyState
+	channelBreaker       map[string]channelBreakerState
+	passiveRefreshAt     map[string]time.Time
+	channelFallbackUntil map[string]time.Time
+	cooldownsPath        string
+	guardMu              sync.Mutex
+	guardFailures        map[string]time.Time
+	deviceTokenCache     deviceTokenCache
+	restrictionWave      *restrictionWaveState
+	originBreaker        *originBreakerState
+	gateway401           *gateway401Gate
 }
 
 func New() *Service {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{
-		sessions:   make(map[string]*session),
-		execCtx:    ctx,
-		cancelExec: cancel,
-		cfg:        DefaultPluginConfig(),
-		configPath: DefaultConfigPath(),
-		schedWake:  make(chan struct{}, 1),
-		usage:      newUsageTracker(),
+		sessions:        make(map[string]*session),
+		execCtx:         ctx,
+		cancelExec:      cancel,
+		cfg:             DefaultPluginConfig(),
+		configPath:      DefaultConfigPath(),
+		schedWake:       make(chan struct{}, 1),
+		usage:           newUsageTracker(),
+		restrictionWave: newRestrictionWaveState(),
+		originBreaker:   newOriginBreakerState(),
+		gateway401:      newGateway401Gate(),
 	}
 	if s.configPath != "" {
 		if loaded, ok, err := loadConfigFromFile(s.configPath); err == nil && ok {
@@ -192,10 +211,21 @@ func (s *Service) Close() {
 		s.fallbackSticky = nil
 		s.channelBreaker = nil
 		s.passiveRefreshAt = nil
+		s.channelFallbackUntil = nil
 		s.cooldownMu.Unlock()
 		s.guardMu.Lock()
 		s.guardFailures = nil
 		s.guardMu.Unlock()
+		s.deviceTokenCache.clear()
+		if s.restrictionWave != nil {
+			s.restrictionWave.clear()
+		}
+		if s.originBreaker != nil {
+			s.originBreaker.clear()
+		}
+		if s.gateway401 != nil {
+			s.gateway401.clear()
+		}
 	})
 }
 
@@ -360,6 +390,9 @@ func (s *Service) start(ctx context.Context, req loginRequest, call func(string,
 		"X-No-Enterprise-Id":   {"true"},
 		"X-No-Department-Info": {"true"},
 	}
+	if tok := s.resolveDeviceTokenForSite(chosen.id, ""); tok != "" {
+		headers["X-Device-Token"] = []string{tok}
+	}
 	if err := request(ctx, chosen, req.HostCallbackID, call, "POST", "/v2/plugin/auth/state?platform="+chosen.id, headers, []byte("{}"), &got); err != nil {
 		return nil, publicUpstreamError(err)
 	}
@@ -493,8 +526,12 @@ func (s *Service) poll(ctx context.Context, req loginRequest, call func(string, 
 	}
 	query := "?state=" + url.QueryEscape(sess.upstreamState)
 	if sess.token == nil {
+		var tokenHeaders map[string][]string
+		if tok := s.resolveDeviceTokenForSite(sess.site.id, ""); tok != "" {
+			tokenHeaders = map[string][]string{"X-Device-Token": {tok}}
+		}
 		var token tokenData
-		err := request(pollCtx, sess.site, req.HostCallbackID, call, "GET", "/v2/plugin/auth/token"+query, nil, nil, &token)
+		err := request(pollCtx, sess.site, req.HostCallbackID, call, "GET", "/v2/plugin/auth/token"+query, tokenHeaders, nil, &token)
 		if err != nil {
 			return pending(err, 11217)
 		}
@@ -570,6 +607,7 @@ type upstreamError struct {
 	code         int
 	invalidToken bool
 	authReason   string
+	retryAfter   string
 }
 
 func (e *upstreamError) Error() string { return "WorkBuddy request failed" }
@@ -633,7 +671,10 @@ func request(ctx context.Context, chosen site, callbackID string, call func(stri
 		return &upstreamError{status: status, invalidToken: authReason == "invalid_token", authReason: authReason}
 	}
 	if status == 408 || status == 429 {
-		return &upstreamError{status: status}
+		return &upstreamError{
+			status:     status,
+			retryAfter: safeRetryAfter(chatHeader(envelope.Result.Headers, "Retry-After")),
+		}
 	}
 	if json.Unmarshal(envelope.Result.Body, &data) != nil {
 		return failure("invalid_upstream", "WorkBuddy returned an invalid response", 502)

@@ -132,7 +132,7 @@ typedef struct { char kind; size_t start, len; int next; } token;
 typedef struct {
     const char *raw;
     size_t len, pos;
-    token tokens[256];
+    token tokens[512];
     int count;
 } document;
 
@@ -144,7 +144,7 @@ static void whitespace(document *doc) {
 
 static int value(document *doc, unsigned depth) {
     whitespace(doc);
-    check(depth < 24 && doc->count < 256 && doc->pos < doc->len, "invalid JSON bounds");
+    check(depth < 24 && doc->count < 512 && doc->pos < doc->len, "invalid JSON bounds");
     int index = doc->count++;
     token *item = &doc->tokens[index];
     item->kind = doc->raw[doc->pos++];

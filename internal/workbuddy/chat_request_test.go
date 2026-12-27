@@ -92,11 +92,11 @@ func executeRequestProtocol(t *testing.T, s *workbuddy.Service, req map[string]a
 
 func TestChatRequestUsesCredentialSiteAndResolvedModel(t *testing.T) {
 	for _, tc := range []struct {
-		site, model, upstreamModel, endpoint, agent string
+		site, model, upstreamModel, endpoint, agent, ideType, ideVersion, agentRuntime, stainlessVersion string
 	}{
-		{"workbuddy", "wb/glm-5.3", "glm-5.3", "https://copilot.tencent.com/v2/chat/completions", "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0"},
-		{"workbuddy-ai", "wb-ai/custom-organization/deployed-model-2026", "custom-organization/deployed-model-2026", "https://www.workbuddy.ai/v2/chat/completions", "WorkBuddy/5.9.3 workbuddy-ai/5.9.3 CLI/2.165.0"},
-		{"workbuddy-ai", "wb-ai/claude-sonnet-4", "claude-sonnet-4", "https://www.workbuddy.ai/v2/chat/completions", "WorkBuddy/5.9.3 workbuddy-ai/5.9.3 CLI/2.165.0"},
+		{"workbuddy", "wb/glm-5.3", "glm-5.3", "https://copilot.tencent.com/v2/chat/completions", "CLI/2.191.3 CodeBuddy/2.191.3", "CLI", "2.191.3", "other", "v24.21.0"},
+		{"workbuddy-ai", "wb-ai/custom-organization/deployed-model-2026", "custom-organization/deployed-model-2026", "https://www.workbuddy.ai/v2/chat/completions", "WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0", "WorkBuddy", "5.13.4", "local-agent", "v22.21.1"},
+		{"workbuddy-ai", "wb-ai/claude-sonnet-4", "claude-sonnet-4", "https://www.workbuddy.ai/v2/chat/completions", "WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0", "WorkBuddy", "5.13.4", "local-agent", "v22.21.1"},
 	} {
 		t.Run(tc.site+"/"+tc.model, func(t *testing.T) {
 			s := workbuddy.New()
@@ -115,9 +115,9 @@ func TestChatRequestUsesCredentialSiteAndResolvedModel(t *testing.T) {
 			for key, want := range map[string]string{
 				"Authorization": "Bearer fixture-browser-access", "X-User-Id": "person", "X-Enterprise-Id": "team", "X-Tenant-Id": "team",
 				"User-Agent": tc.agent, "Content-Type": "application/json", "Content-Encoding": "gzip", "Accept": "application/json",
-				"X-Agent-Type": "main", "X-Agent-Runtime": "local-agent", "X-Stainless-Retry-Count": "0", "X-Stainless-Timeout": "1200",
-				"X-Stainless-Lang": "js", "X-Stainless-Package-Version": "6.25.0", "X-Stainless-Runtime": "node", "X-Stainless-Runtime-Version": "v22.21.1",
-				"X-Product": "SaaS", "X-IDE-Type": "WorkBuddy", "X-Agent-Intent": "craft", "X-Agent-Purpose": "conversation", "X-IDE-Name": "WorkBuddy", "X-IDE-Version": "5.9.3",
+				"X-Agent-Type": "main", "X-Agent-Runtime": tc.agentRuntime, "X-Stainless-Retry-Count": "0", "X-Stainless-Timeout": "1200",
+				"X-Stainless-Lang": "js", "X-Stainless-Package-Version": "7.39.0", "X-Stainless-Runtime": "node", "X-Stainless-Runtime-Version": tc.stainlessVersion,
+				"X-Product": "SaaS", "X-IDE-Type": tc.ideType, "X-Agent-Intent": "craft", "X-Agent-Purpose": "conversation", "X-IDE-Name": tc.ideType, "X-IDE-Version": tc.ideVersion,
 			} {
 				if got := sent.Headers[key]; len(got) != 1 || got[0] != want {
 					t.Errorf("header %s = %v, want %q", key, got, want)
@@ -130,6 +130,9 @@ func TestChatRequestUsesCredentialSiteAndResolvedModel(t *testing.T) {
 			arch := map[string]string{"amd64": "x64", "arm64": "arm64", "arm": "arm", "386": "x32"}[runtime.GOARCH]
 			if arch == "" {
 				arch = "other:" + runtime.GOARCH
+			}
+			if tc.site == "workbuddy" {
+				osName, arch = "Linux", "x64"
 			}
 			if sent.Headers["X-Stainless-OS"][0] != osName || sent.Headers["X-Stainless-Arch"][0] != arch {
 				t.Error("SDK runtime attribution differs from actual OS and architecture")

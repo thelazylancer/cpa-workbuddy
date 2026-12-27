@@ -34,6 +34,9 @@ func TestExecutionFaultClassesAndSafeRetryHints(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := workbuddy.New()
 			defer s.Close()
+			if err := s.Reconfigure([]byte("cn_backup_origin_enabled: false\n")); err != nil {
+				t.Fatal(err)
+			}
 			opens, closes, reads := 0, 0, 0
 			_, err := invoke(s, context.Background(), "executor.execute", chatWireRequest(parsedIdentity(t, "workbuddy", ""), false), func(method string, _ []byte) ([]byte, error) {
 				switch method {
@@ -67,6 +70,9 @@ func TestExecutionFaultClassesAndSafeRetryHints(t *testing.T) {
 func TestExecutionErrorReadIsBoundedAndClosesUpstream(t *testing.T) {
 	s := workbuddy.New()
 	defer s.Close()
+	if err := s.Reconfigure([]byte("cn_backup_origin_enabled: false\n")); err != nil {
+		t.Fatal(err)
+	}
 	reads, closes := 0, 0
 	_, err := invoke(s, context.Background(), "executor.execute", chatWireRequest(parsedIdentity(t, "workbuddy", ""), false), func(method string, _ []byte) ([]byte, error) {
 		switch method {

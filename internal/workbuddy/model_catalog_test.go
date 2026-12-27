@@ -139,9 +139,9 @@ func TestModelCatalogReasoningAndSiteImageRules(t *testing.T) {
 	for _, site := range []string{"workbuddy", "workbuddy-ai"} {
 		t.Run(site, func(t *testing.T) {
 			models := parseCatalog(t, site, config)
-			if models[0].Images != (site == "workbuddy") || !models[1].Images || !models[2].Images || models[3].Images ||
+			if models[0].Images != (site == "workbuddy") || models[1].Images != (site == "workbuddy") || !models[2].Images || models[3].Images ||
 				models[13].Images != (site == "workbuddy") || models[14].Images != (site == "workbuddy") ||
-				!models[15].Images || models[16].Images {
+				models[15].Images != (site == "workbuddy") || models[16].Images {
 				t.Fatal("supportsImages or international text-only GLM rules changed")
 			}
 			wants := [][]string{nil, nil, {"low", "medium", "high", "max"}, {"high"}, {"none", "low", "xhigh", "max"}, {"none", "max"}, {"none", "high"}, {"none", "low", "high", "max"}, {"none", "low", "high", "max"}, {"none", "low", "high", "xhigh", "max"}, {"none", "low", "high", "max"}, {"none", "high"}, nil, nil, nil, nil, nil}
