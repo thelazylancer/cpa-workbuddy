@@ -296,6 +296,7 @@ func (s *Service) buildDashboard(ctx context.Context, callbackID string, call fu
 
 	accounts := make([]DashboardAccount, len(entries))
 	blockedByAccount := make([][]BlockedModel, len(entries))
+	guardAccounts := make([]*freeGuardAccount, len(entries))
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	now := time.Now().UTC()
@@ -378,12 +379,24 @@ func (s *Service) buildDashboard(ctx context.Context, callbackID string, call fu
 					exposed = filterCatalogModels(rec.Site.id, exposed)
 				}
 				blockedByAccount[idx] = freeBlockedModels(rec.Stored, rec.Auth.ID, rec.Site.id, exposed, s.Config())
+				if !e.Disabled {
+					if acct, ok := newFreeGuardAccount(rec.Auth.ID, rec.Site.id, rec.Stored); ok {
+						guardAccounts[idx] = &acct
+					}
+				}
 			}
 
 			accounts[idx] = item
 		}(i, entry)
 	}
 	wg.Wait()
+	guardMap := make(map[string]freeGuardAccount, len(guardAccounts))
+	for _, acct := range guardAccounts {
+		if acct != nil {
+			guardMap[acct.authID] = *acct
+		}
+	}
+	s.replaceFreeGuardAccounts(guardMap)
 
 	cfg := s.Config()
 	return DashboardResponse{
@@ -507,6 +520,7 @@ func (s *Service) fetchAccountModels(ctx context.Context, callbackID string, cal
 	}
 	rec.Stored.ModelSnapshot = newModelSnapshot(rec.Stored.ModelSnapshot, rec.Auth.ID, rec.Site.id, models, now, s.Config())
 	rec.Stored.ModelDiscoveryFailure = ""
+	s.recordFreeGuardAccount(rec.Auth.ID, rec.Site.id, rec.Stored)
 	if nextAuth, aErr := authFromCredential(rec.Stored, rec.Auth.Metadata); aErr == nil {
 		if saveErr := hostAuthSaveCredential(call, rec, nextAuth); saveErr != nil {
 			emitHostLog(call, callbackID, "warn", "WorkBuddy failed to persist model snapshot", map[string]any{
@@ -615,5 +629,6 @@ func (s *Service) allowPaidForAuth(ctx context.Context, callbackID string, call 
 		})
 		return false, failure("credential_save_failed", "WorkBuddy failed to persist free model guard state", 502)
 	}
+	s.recordFreeGuardAccount(rec.Auth.ID, rec.Site.id, rec.Stored)
 	return true, nil
 }

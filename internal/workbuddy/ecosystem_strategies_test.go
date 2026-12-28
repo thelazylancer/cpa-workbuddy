@@ -147,7 +147,7 @@ func TestCNLinuxCLIProfileAndDeviceTokenResolution(t *testing.T) {
 		StorageJSON: auth.StorageJSON,
 		Headers:     map[string][]string{"X-Parent-Request-ID": {"bad"}, "Origin": {"https://evil.example"}},
 		Payload:     []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,13 +563,13 @@ func TestWorkBuddy2APIPanelRealDeviceHardening(t *testing.T) {
 	s := New()
 	defer s.Close()
 
-	// 1. 1.3 KiB v3:... token accepted; >4096 or non-ASCII rejected; .txt dir lookup; intl opt-in.
-	bigTok := "v3:" + strings.Repeat("aB0-_", 260) // 1303 bytes
+	// 1. 24 KiB v3:... token accepted; >65536 or non-ASCII rejected; .txt dir lookup; intl opt-in.
+	bigTok := "v3:" + strings.Repeat("aB0-_", 4915) // ~24 KiB (5.13.x real-device range)
 	if err := s.Reconfigure([]byte("device_token: " + bigTok + "\n")); err != nil {
-		t.Fatalf("1.3KB device_token should be accepted: %v", err)
+		t.Fatalf("24KB device_token should be accepted: %v", err)
 	}
-	if err := s.Reconfigure([]byte("device_token: " + strings.Repeat("x", 4097) + "\n")); err == nil {
-		t.Fatal(">4096 byte device_token must be rejected")
+	if err := s.Reconfigure([]byte("device_token: " + strings.Repeat("x", 65537) + "\n")); err == nil {
+		t.Fatal(">65536 byte device_token must be rejected")
 	}
 	if err := s.Reconfigure([]byte("device_token: \"v3:bad token\"\n")); err == nil {
 		t.Fatal("device_token with whitespace must be rejected")

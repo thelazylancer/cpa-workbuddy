@@ -165,7 +165,7 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 		}
 		return resp, err
 	}
-	prepared, err := s.prepareChat(req)
+	prepared, err := s.prepareChat(req, call)
 	if err != nil {
 		return nil, err
 	}

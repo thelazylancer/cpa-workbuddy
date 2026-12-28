@@ -3047,7 +3047,7 @@
     }
 
     /* Fallback visual picker */
-    .fb-stack { display: flex; flex-direction: column; gap: 10px; width: 100%; max-width: 520px; }
+    .fb-stack { display: flex; flex-direction: column; gap: 10px; width: 100%; max-width: none; }
     .fb-chain-preview {
       display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
       padding: 8px 10px; border-radius: 8px;
@@ -3062,7 +3062,7 @@
       color: var(--text-primary);
     }
     .fb-chain-step.is-free { background: var(--success-badge-bg); border-color: var(--success-badge-border); color: var(--success-badge-text); }
-    .fb-chain-step.is-paid { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.4); color: #b45309; }
+    .fb-chain-step.is-paid { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.45); color: var(--amber-color, #fbbf24); }
     .fb-selected-list, .fb-pool-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     .fb-chip {
       display: inline-flex; align-items: center; gap: 5px;
@@ -3083,8 +3083,13 @@
     }
     .fb-pool-btn:hover { border-color: var(--success-badge-border); color: var(--success-badge-text); background: var(--success-badge-bg); }
     .fb-pool-btn.is-active { display: none; }
-    .fb-row-full { flex-direction: column; align-items: stretch; gap: 8px; }
-    .fb-row-full .field-control { width: 100%; justify-content: flex-start; }
+    .field-row.fb-row-full {
+      grid-column: 1 / -1;
+      grid-template-columns: minmax(0, 1fr);
+      align-items: stretch;
+      gap: 10px;
+    }
+    .field-row.fb-row-full .field-control { width: auto; justify-content: flex-start; }
   </style>
 </head>
 <body>
@@ -3144,6 +3149,14 @@
         </nav>
 
         <div class="dock-utilities">
+          <button type="button" id="btnRefreshStatus" class="btn btn-secondary btn-sm" onclick="refreshPanelStatus()" title="刷新全部账号配额、今日状态与调度状态" disabled>
+            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10"/>
+              <polyline points="1 20 1 14 7 14"/>
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
+            </svg>
+            <span>刷新</span>
+          </button>
           <button type="button" id="scheduleStatusBadge" class="schedule-pill active" onclick="switchTab('config')" title="点击进入配置中心">
             <span class="schedule-dot" aria-hidden="true"></span>
             <span id="scheduleStatusText">自动调度</span>
@@ -3783,7 +3796,7 @@
                   <span class="field-hint">可选：桌面端请求附加的 v3:... 设备令牌（留空不发送）</span>
                 </div>
                 <div class="field-control">
-                  <input type="text" id="cfgDeviceToken" class="cp-input" maxlength="4096" placeholder="v3:..." oninput="onConfigFormInput()">
+                  <input type="text" id="cfgDeviceToken" class="cp-input" maxlength="65536" placeholder="v3:..." oninput="onConfigFormInput()">
                 </div>
               </div>
 
@@ -4384,11 +4397,12 @@
         overlay.hidden = !(dashboardLoading || activeBatchOp === "refresh");
       }
 
-      const refreshBtn = el("btnRefreshAll");
-      if (refreshBtn) {
-        refreshBtn.disabled = busy || !getManagementKey();
-        setButtonContent(refreshBtn, activeBatchOp === "refresh" || dashboardLoading, "刷新中...", "刷新配额", ICONS.refresh);
-      }
+      const refreshing = activeBatchOp === "refresh" || dashboardLoading;
+      [[el("btnRefreshAll"), "刷新配额"], [el("btnRefreshStatus"), "刷新"]].forEach(([btn, idleLabel]) => {
+        if (!btn) return;
+        btn.disabled = busy || !getManagementKey();
+        setButtonContent(btn, refreshing, "刷新中...", idleLabel, ICONS.refresh);
+      });
 
       const checkinBatchBtn = el("btnCheckinAll");
       if (checkinBatchBtn) {
@@ -5880,6 +5894,12 @@
       return { validThreshold, validTTL, validFirstEvent, valid: validThreshold && validTTL && validFirstEvent };
     }
 
+    function configFormDirty() {
+      if (!savedConfigSnapshot) return true;
+      const cur = readConfigFormState();
+      return Object.keys(savedConfigSnapshot).some(k => cur[k] !== savedConfigSnapshot[k]);
+    }
+
     function onConfigFormInput() {
       const cur = readConfigFormState();
       el("configPrefixWarning").hidden = cur.cn_model_prefix || cur.intl_model_prefix;
@@ -5887,34 +5907,7 @@
       if (ruler) ruler.classList.toggle("is-paused", !cur.auto_checkin_enabled);
       const validTime = updateWindowPreview(cur.auto_checkin_time);
       const guard = validateGuardConfig(cur);
-      const dirty = !savedConfigSnapshot ||
-        cur.cn_model_prefix !== savedConfigSnapshot.cn_model_prefix ||
-        cur.intl_model_prefix !== savedConfigSnapshot.intl_model_prefix ||
-        cur.smart_model_aggregation !== savedConfigSnapshot.smart_model_aggregation ||
-        cur.block_paid_after_free !== savedConfigSnapshot.block_paid_after_free ||
-        cur.exclude_auto_models !== savedConfigSnapshot.exclude_auto_models ||
-        cur.auto_checkin_enabled !== savedConfigSnapshot.auto_checkin_enabled ||
-        cur.auto_checkin_time !== savedConfigSnapshot.auto_checkin_time ||
-        cur.min_credit_threshold !== savedConfigSnapshot.min_credit_threshold ||
-        cur.quota_guard_ttl_seconds !== savedConfigSnapshot.quota_guard_ttl_seconds ||
-        cur.fallback_mode !== savedConfigSnapshot.fallback_mode ||
-        cur.fallback_free_models !== savedConfigSnapshot.fallback_free_models ||
-        cur.fallback_paid_model !== savedConfigSnapshot.fallback_paid_model ||
-        cur.fallback_primary_models !== savedConfigSnapshot.fallback_primary_models ||
-        cur.first_event_timeout_seconds !== savedConfigSnapshot.first_event_timeout_seconds ||
-        cur.title_interception_mode !== savedConfigSnapshot.title_interception_mode ||
-        cur.tool_obfuscation_mode !== savedConfigSnapshot.tool_obfuscation_mode ||
-        cur.stream_resume_enabled !== savedConfigSnapshot.stream_resume_enabled ||
-        cur.client_app_version !== savedConfigSnapshot.client_app_version ||
-        cur.client_cli_version !== savedConfigSnapshot.client_cli_version ||
-        cur.cn_outbound_profile !== savedConfigSnapshot.cn_outbound_profile ||
-        cur.device_token !== savedConfigSnapshot.device_token ||
-        cur.device_token_path !== savedConfigSnapshot.device_token_path ||
-        cur.device_token_intl !== savedConfigSnapshot.device_token_intl ||
-        cur.cn_backup_origin_enabled !== savedConfigSnapshot.cn_backup_origin_enabled ||
-        cur.prompt_cache_key_enabled !== savedConfigSnapshot.prompt_cache_key_enabled ||
-        cur.stream_tool_recovery_enabled !== savedConfigSnapshot.stream_tool_recovery_enabled ||
-        cur.growth_tasks_enabled !== savedConfigSnapshot.growth_tasks_enabled;
+      const dirty = configFormDirty();
       el("btnResetConfig").disabled = !dirty;
       el("btnSaveConfig").disabled = !dirty || !validTime || !guard.valid;
 
@@ -6840,6 +6833,16 @@
         activeBatchOp = null;
         renderDashboard();
       }
+    }
+
+    async function refreshPanelStatus() {
+      if (toolbarBusy()) return;
+      if (currentTabId === "config" && configFormDirty()) {
+        showToast("配置有未保存更改，请先保存或重置后再刷新状态", "info");
+        return;
+      }
+      await refreshAllAccounts();
+      if (currentTabId === "usage") await loadUsageStats(false, true);
     }
 
     async function refreshSingleQuota(authIndex) {

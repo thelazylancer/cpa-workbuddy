@@ -63,11 +63,11 @@ type chatMessage struct {
 	toolResult bool
 }
 
-func (s *Service) prepareChat(req executorRequest) (preparedChat, error) {
-	return s.prepareChatWithOverride(req, "", false)
+func (s *Service) prepareChat(req executorRequest, call func(string, []byte) ([]byte, error)) (preparedChat, error) {
+	return s.prepareChatWithOverride(req, "", false, call)
 }
 
-func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamModel string, bypassFreeGuard bool) (preparedChat, error) {
+func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamModel string, bypassFreeGuard bool, call func(string, []byte) ([]byte, error)) (preparedChat, error) {
 	headers, err := (AuthData{ID: req.AuthID, Provider: req.AuthProvider, StorageJSON: req.StorageJSON}).RequestHeaders()
 	if err != nil {
 		return preparedChat{}, err
@@ -97,7 +97,7 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 	}
 	capabilities := accountChatModel(stored, req.AuthID, model)
 	if !bypassFreeGuard {
-		if err := s.enforceFreeModelGuard(stored, req.AuthID, requestedModel, model, capabilities); err != nil {
+		if err := s.enforceFreeModelGuard(stored, req.AuthID, chosen, req.Model, requestedModel, model, capabilities, call); err != nil {
 			return preparedChat{}, err
 		}
 	}

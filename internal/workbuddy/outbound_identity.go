@@ -16,11 +16,11 @@ import (
 
 const (
 	deviceTokenCacheTTL = 5 * time.Second
-	maxDeviceTokenBytes = 4096
+	maxDeviceTokenBytes = 65536
 )
 
-// validDeviceToken accepts single-line visible ASCII (0x21..0x7E) up to 4096
-// bytes. Real TuringShieldSDK v3 tokens are typically 1.2-1.3 KiB.
+// validDeviceToken accepts single-line visible ASCII (0x21..0x7E) up to 64 KiB.
+// Real 5.13.x TuringShieldSDK v3 tokens can reach 22-30 KiB.
 func validDeviceToken(tok string) bool {
 	if len(tok) == 0 || len(tok) > maxDeviceTokenBytes {
 		return false

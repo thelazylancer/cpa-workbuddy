@@ -9,23 +9,179 @@ import (
 
 const freeModelGuardErrorCode = "paid_model_blocked"
 
-// enforceFreeModelGuard blocks a request when the selected account previously
-// observed the requested model as free and the current catalog no longer marks
-// it free. This prevents a silent fallback to a paid variant when the free
-// promotion disappears. Free variants remain routed normally while available.
-func (s *Service) enforceFreeModelGuard(stored credential, authID, requestedModel, upstreamModel string, catalog *CatalogModel) error {
+type freeGuardAccount struct {
+	authID string
+	siteID string
+	stored credential
+}
+
+func cloneModelFreeHistory(history *modelFreeHistory) *modelFreeHistory {
+	if history == nil {
+		return nil
+	}
+	return &modelFreeHistory{
+		Canonical:        slices.Clone(history.Canonical),
+		Exact:            slices.Clone(history.Exact),
+		AllowedCanonical: slices.Clone(history.AllowedCanonical),
+		AllowedExact:     slices.Clone(history.AllowedExact),
+	}
+}
+
+func cloneModelSnapshotForGuard(snap *modelSnapshot) *modelSnapshot {
+	if snap == nil {
+		return nil
+	}
+	return &modelSnapshot{
+		AuthID:      snap.AuthID,
+		Site:        snap.Site,
+		CapturedAt:  snap.CapturedAt,
+		Models:      slices.Clone(snap.Models),
+		FreeHistory: cloneModelFreeHistory(snap.FreeHistory),
+	}
+}
+
+func newFreeGuardAccount(authID, siteID string, stored credential) (freeGuardAccount, bool) {
+	authID = strings.TrimSpace(authID)
+	if authID == "" || stored.ModelDiscoveryFailure != "" || !validModelSnapshot(stored.ModelSnapshot, authID, siteID) {
+		return freeGuardAccount{}, false
+	}
+	return freeGuardAccount{
+		authID: authID,
+		siteID: siteID,
+		stored: credential{
+			Site:          siteID,
+			ModelSnapshot: cloneModelSnapshotForGuard(stored.ModelSnapshot),
+		},
+	}, true
+}
+
+func (s *Service) recordFreeGuardAccount(authID, siteID string, stored credential) {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return
+	}
+	acct, ok := newFreeGuardAccount(authID, siteID, stored)
+	s.freeGuardMu.Lock()
+	defer s.freeGuardMu.Unlock()
+	if !ok {
+		delete(s.freeGuardAccounts, authID)
+		return
+	}
+	if s.freeGuardAccounts == nil {
+		s.freeGuardAccounts = make(map[string]freeGuardAccount)
+	}
+	s.freeGuardAccounts[authID] = acct
+}
+
+func (s *Service) replaceFreeGuardAccounts(accounts map[string]freeGuardAccount) {
+	s.freeGuardMu.Lock()
+	s.freeGuardAccounts = accounts
+	s.freeGuardHydrated = true
+	s.freeGuardMu.Unlock()
+}
+
+func (s *Service) ensureFreeGuardHydrated(call func(string, []byte) ([]byte, error)) {
+	s.freeGuardMu.Lock()
+	hydrated := s.freeGuardHydrated
+	s.freeGuardMu.Unlock()
+	if hydrated || call == nil {
+		return
+	}
+	s.freeGuardHydrateMu.Lock()
+	defer s.freeGuardHydrateMu.Unlock()
+	s.freeGuardMu.Lock()
+	hydrated = s.freeGuardHydrated
+	s.freeGuardMu.Unlock()
+	if hydrated {
+		return
+	}
+	entries, err := hostAuthList(call)
+	if err != nil {
+		return
+	}
+	loaded := make(map[string]freeGuardAccount, len(entries))
+	for _, entry := range entries {
+		if entry.Disabled {
+			continue
+		}
+		rec, rErr := hostAuthGet(call, entry.AuthIndex)
+		if rErr != nil {
+			continue
+		}
+		if acct, ok := newFreeGuardAccount(rec.Auth.ID, rec.Site.id, rec.Stored); ok {
+			loaded[rec.Auth.ID] = acct
+		}
+	}
+	s.freeGuardMu.Lock()
+	if s.freeGuardAccounts == nil {
+		s.freeGuardAccounts = make(map[string]freeGuardAccount, len(loaded))
+	}
+	for authID, acct := range loaded {
+		if _, exists := s.freeGuardAccounts[authID]; !exists {
+			s.freeGuardAccounts[authID] = acct
+		}
+	}
+	s.freeGuardHydrated = true
+	s.freeGuardMu.Unlock()
+}
+
+func freeGuardCrossSite(chosen site, rawModel string, cfg PluginConfig) bool {
+	return !strings.HasPrefix(rawModel, chosen.modelPrefix) && !cfg.CNModelPrefix && !cfg.IntlModelPrefix
+}
+
+func accountBlocksRequestedModel(stored credential, authID, requestedModel string, cfg PluginConfig) bool {
+	if stored.ModelDiscoveryFailure != "" || !validModelSnapshot(stored.ModelSnapshot, authID, stored.Site) {
+		return false
+	}
+	history := stored.ModelSnapshot.FreeHistory
+	if !modelFreeHistoryMatches(history, cfg.SmartModelAggregation, requestedModel) ||
+		modelFreeHistoryAllowed(history, requestedModel) {
+		return false
+	}
+	upstream := requestedModel
+	if cfg.SmartModelAggregation {
+		upstream = resolveUpstreamCatalogModel(stored, authID, requestedModel)
+	}
+	model := accountChatModel(stored, authID, upstream)
+	if model == nil || catalogModelIsFree(model) {
+		return false
+	}
+	return true
+}
+
+func (s *Service) peerBlocksRequestedModel(authID string, chosen site, rawModel, requestedModel string, cfg PluginConfig, call func(string, []byte) ([]byte, error)) bool {
+	s.ensureFreeGuardHydrated(call)
+	crossSite := freeGuardCrossSite(chosen, rawModel, cfg)
+	s.freeGuardMu.Lock()
+	defer s.freeGuardMu.Unlock()
+	for peerID, peer := range s.freeGuardAccounts {
+		if peerID == authID || (!crossSite && peer.siteID != chosen.id) {
+			continue
+		}
+		if accountBlocksRequestedModel(peer.stored, peerID, requestedModel, cfg) {
+			return true
+		}
+	}
+	return false
+}
+
+// enforceFreeModelGuard blocks a paid request when the selected account or any
+// enabled peer sharing the same exposed model pool previously observed the
+// requested model as free and no longer marks it free. This prevents both
+// single-account silent fallback and CPA 429 failover onto paid peers when a
+// free promotion disappears. Free variants remain routed normally while available.
+func (s *Service) enforceFreeModelGuard(stored credential, authID string, chosen site, rawModel, requestedModel, upstreamModel string, catalog *CatalogModel, call func(string, []byte) ([]byte, error)) error {
 	cfg := s.Config()
 	if !cfg.BlockPaidAfterFree {
 		return nil
 	}
-	if stored.ModelDiscoveryFailure != "" || !validModelSnapshot(stored.ModelSnapshot, authID, stored.Site) {
-		return nil
-	}
+	s.recordFreeGuardAccount(authID, chosen.id, stored)
 	if catalogModelIsFree(catalog) {
 		return nil
 	}
-	if !modelFreeHistoryMatches(stored.ModelSnapshot.FreeHistory, cfg.SmartModelAggregation, requestedModel) ||
-		modelFreeHistoryAllowed(stored.ModelSnapshot.FreeHistory, requestedModel) {
+	blocked := accountBlocksRequestedModel(stored, authID, requestedModel, cfg) ||
+		s.peerBlocksRequestedModel(authID, chosen, rawModel, requestedModel, cfg, call)
+	if !blocked {
 		return nil
 	}
 	model := strings.TrimSpace(upstreamModel)

@@ -236,7 +236,7 @@ func ConfigFields() []ConfigField {
 			Name:        "device_token",
 			Type:        "string",
 			Default:     "",
-			Description: "Optional static v3:... X-Device-Token (up to 4096 visible ASCII bytes) sent on desktop chat, login, refresh, and billing requests",
+			Description: "Optional static v3:... X-Device-Token (up to 65536 visible ASCII bytes) sent on desktop chat, login, refresh, and billing requests",
 		},
 		{
 			Name:        "device_token_path",
@@ -350,7 +350,7 @@ func normalizeConfig(cfg PluginConfig) (PluginConfig, error) {
 	}
 	cfg.DeviceToken = strings.TrimSpace(cfg.DeviceToken)
 	if cfg.DeviceToken != "" && !validDeviceToken(cfg.DeviceToken) {
-		return PluginConfig{}, failure("invalid_config", "device_token must be visible ASCII up to 4096 bytes", 400)
+		return PluginConfig{}, failure("invalid_config", "device_token must be visible ASCII up to 65536 bytes", 400)
 	}
 	cfg.DeviceTokenPath = strings.TrimSpace(cfg.DeviceTokenPath)
 	if cfg.DeviceTokenPath != "" && (!safeValue(cfg.DeviceTokenPath) || len(cfg.DeviceTokenPath) > 512) {

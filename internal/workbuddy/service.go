@@ -138,6 +138,10 @@ type Service struct {
 	upstreamStrikes      map[modelCooldownKey]int
 	fallbackSticky       map[modelCooldownKey]fallbackStickyState
 	channelBreaker       map[string]channelBreakerState
+	freeGuardHydrateMu   sync.Mutex
+	freeGuardMu          sync.Mutex
+	freeGuardHydrated    bool
+	freeGuardAccounts    map[string]freeGuardAccount
 	passiveRefreshAt     map[string]time.Time
 	channelFallbackUntil map[string]time.Time
 	cooldownsPath        string

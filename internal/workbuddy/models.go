@@ -145,6 +145,7 @@ func (s *Service) discoverModelsWithMode(ctx context.Context, req authModelReque
 			stored.ModelSnapshot = nextSnapshot
 			stored.ModelDiscoveryFailure = ""
 		}
+		s.recordFreeGuardAccount(req.AuthID, chosen.id, stored)
 		if len(models) == 0 {
 			status = "empty"
 		}
@@ -205,6 +206,7 @@ func (s *Service) finishDiscoveryFailure(ctx context.Context, req authModelReque
 	if reason == "auth_rejected" || reason == "missing_cli_config" || reason == "invalid_model_config" {
 		changed = stored.ModelDiscoveryFailure != reason
 		stored.ModelDiscoveryFailure = reason
+		s.recordFreeGuardAccount(req.AuthID, chosen.id, stored)
 	} else if reason == "temporary_failure" && stored.ModelDiscoveryFailure == "" && validModelSnapshot(stored.ModelSnapshot, req.AuthID, chosen.id) {
 		models = stored.ModelSnapshot.Models
 		status = "snapshot"

@@ -399,3 +399,76 @@ func TestFreeModelGuardPreservesExplicitPaidAndAggregationOff(t *testing.T) {
 		t.Fatalf("aggregation-off guard did not block: %v upstream=%d", err, upstream)
 	}
 }
+
+func freeGuardPanelRefreshIndex(t *testing.T, s *workbuddy.Service, h *fakeHostHarness, authIndex string) workbuddy.AuthData {
+	t.Helper()
+	q := url.Values{"auth_index": {authIndex}, "refresh": {"1"}}
+	res, err := s.HandleManagement(context.Background(), "free-guard-panel", h.call, http.MethodGet, "/v0/management/plugins/cpa-workbuddy/models", q, nil, "0.3.1")
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("model refresh for %s failed: status=%d err=%v", authIndex, res.StatusCode, err)
+	}
+	return freeGuardHostAuth(t, s, h, authIndex)
+}
+
+func TestFreeModelGuardBlocksCrossSitePeerWhenBothPrefixesOff(t *testing.T) {
+	s := workbuddy.New()
+	defer s.Close()
+	cfgYAML := "cn_model_prefix: false\nintl_model_prefix: false\nblock_paid_after_free: true\nsmart_model_aggregation: true\n"
+	if err := s.Reconfigure([]byte(cfgYAML)); err != nil {
+		t.Fatal(err)
+	}
+	intlAuth := guardTestAuth(t, "workbuddy-ai", "intl-u1", nil)
+	cnAuth := guardTestAuth(t, "workbuddy", "cn-u1", nil)
+	h := newFakeHostHarness(t, []workbuddy.AuthData{intlAuth, cnAuth})
+
+	const kimiFree = `{"agents":[{"name":"cli","models":["kimi-k3.2-flash"]}],"models":[{"id":"kimi-k3.2-flash","name":"Kimi K3.2 Flash","credits":"x0.00"}]}`
+	const kimiPaid = `{"agents":[{"name":"cli","models":["kimi-k3.2-flash"]}],"models":[{"id":"kimi-k3.2-flash","name":"Kimi K3.2 Flash","credits":"x0.10"}]}`
+	catalog := kimiFree
+	setFreeGuardCatalog(h, &catalog)
+
+	// Intl observes kimi-k3.2-flash as free; CN has always seen it as paid.
+	freeGuardPanelRefreshIndex(t, s, h, "workbuddy-ai-a")
+	catalog = kimiPaid
+	freeGuardPanelRefreshIndex(t, s, h, "workbuddy-ai-a")
+	cnPaid := freeGuardPanelRefreshIndex(t, s, h, "workbuddy-b")
+
+	// Unprefixed shared model on CN paid peer must be blocked to prevent CPA 429 failover.
+	upstream := 0
+	_, err := invoke(s, context.Background(), "executor.execute", requestProtocolInput(cnPaid, "kimi-k3.2-flash", guardChatPayload()), guardExecuteCall(h, &upstream))
+	if detail, ok := errors.AsType[*workbuddy.Error](err); !ok || detail.Code != "paid_model_blocked" || detail.HTTPStatus != http.StatusTooManyRequests || upstream != 0 {
+		t.Fatalf("cross-site unprefixed paid peer was not blocked: err=%v upstream=%d", err, upstream)
+	}
+
+	// Explicit wb/ prefix targets CN only and is not blocked by intl history.
+	upstream = 0
+	if _, err := invoke(s, context.Background(), "executor.execute", requestProtocolInput(cnPaid, "wb/kimi-k3.2-flash", guardChatPayload()), guardExecuteCall(h, &upstream)); err != nil {
+		t.Fatalf("explicit CN prefix was unexpectedly blocked: %v", err)
+	}
+	if upstream != 1 {
+		t.Fatalf("explicit CN prefix upstream = %d, want 1", upstream)
+	}
+
+	// After a restart with an empty in-memory cache, lazy host hydration still blocks the CN paid peer.
+	restarted := workbuddy.New()
+	defer restarted.Close()
+	if err := restarted.Reconfigure([]byte(cfgYAML)); err != nil {
+		t.Fatal(err)
+	}
+	upstream = 0
+	_, err = invoke(restarted, context.Background(), "executor.execute", requestProtocolInput(cnPaid, "kimi-k3.2-flash", guardChatPayload()), guardExecuteCall(h, &upstream))
+	if detail, ok := errors.AsType[*workbuddy.Error](err); !ok || detail.Code != "paid_model_blocked" || upstream != 0 {
+		t.Fatalf("restarted cross-site guard did not block via hydration: err=%v upstream=%d", err, upstream)
+	}
+
+	// Clearing via allow-paid unblocks the shared pool immediately.
+	if res := freeGuardAllowPaid(t, restarted, h, "kimi-k3.2-flash"); res.StatusCode != http.StatusOK {
+		t.Fatalf("allow-paid failed: status=%d body=%s", res.StatusCode, string(res.Body))
+	}
+	upstream = 0
+	if _, err := invoke(restarted, context.Background(), "executor.execute", requestProtocolInput(cnPaid, "kimi-k3.2-flash", guardChatPayload()), guardExecuteCall(h, &upstream)); err != nil {
+		t.Fatalf("post-allow-paid request failed: %v", err)
+	}
+	if upstream != 1 {
+		t.Fatalf("post-allow-paid upstream = %d, want 1", upstream)
+	}
+}

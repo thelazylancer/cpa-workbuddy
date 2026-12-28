@@ -672,7 +672,7 @@ func (s *Service) executeWithFallback(ctx context.Context, req executorRequest, 
 			continue
 		}
 		// Only bypass free_model_guard when explicitly routing to an allowed paid fallback target.
-		prepared, prepErr := s.prepareChatWithOverride(req, cand.model, cand.allowPaid)
+		prepared, prepErr := s.prepareChatWithOverride(req, cand.model, cand.allowPaid, call)
 		if prepErr != nil {
 			lastErr = prepErr
 			continue
