@@ -31,6 +31,7 @@ const (
 	CheckinPath       = "/v0/management/plugins/" + Name + "/checkin"
 	SettingsPath      = "/v0/management/plugins/" + Name + "/settings"
 	ModelsPath        = "/v0/management/plugins/" + Name + "/models"
+	SessionStatusPath = "/v0/management/plugins/" + Name + "/session/status"
 	TransferBasePath  = "/v0/management/plugins/" + Name + "/transfer"
 	PanelResourcePath = "/panel"
 	MaxRPCPayload     = 64 << 20
@@ -246,6 +247,7 @@ func (r *Runtime) Handle(method string, raw []byte) []byte {
 					{Method: "POST", Path: TransferBasePath + "/preview"},
 					{Method: "POST", Path: TransferBasePath + "/export"},
 					{Method: "POST", Path: TransferBasePath + "/import"},
+					{Method: "POST", Path: SessionStatusPath},
 				},
 				Resources: []resourceRoute{
 					{

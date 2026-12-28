@@ -12,17 +12,19 @@ func nextDailyWindow(now time.Time, anchor, completedDay string) dailyWindow {
 	if err != nil {
 		hour, minute = 9, 0
 	}
-	// An evening anchor can still have a live window after midnight. Build
-	// the anchor from the calendar date each time so DST doesn't shift it.
-	day := now.AddDate(0, 0, -1)
+	// Always anchor daily check-in windows to UTC+8 Beijing time so Docker/UTC
+	// hosts do not shift a 09:00 anchor to 17:00 CST.
+	loc := beijingLocation
+	nowCST := now.In(loc)
+	day := time.Date(nowCST.Year(), nowCST.Month(), nowCST.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, -1)
 	if day.Format(time.DateOnly) <= completedDay {
-		if completed, err := time.ParseInLocation(time.DateOnly, completedDay, now.Location()); err == nil {
+		if completed, err := time.ParseInLocation(time.DateOnly, completedDay, loc); err == nil {
 			day = completed.AddDate(0, 0, 1)
 		}
 	}
 	jitter := AutoCheckinJitter * time.Second
 	for {
-		base := time.Date(day.Year(), day.Month(), day.Day(), hour, minute, 0, 0, day.Location())
+		base := time.Date(day.Year(), day.Month(), day.Day(), hour, minute, 0, 0, loc)
 		end := base.Add(jitter)
 		if day.Format(time.DateOnly) > completedDay && end.After(now) {
 			return dailyWindow{day: day.Format(time.DateOnly), start: base.Add(-jitter), end: end}

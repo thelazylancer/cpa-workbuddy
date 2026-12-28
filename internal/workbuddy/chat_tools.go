@@ -82,24 +82,68 @@ func fitChatTools(body map[string]json.RawMessage, messages []chatMessage) (map[
 	invalid := func() error { return failure("invalid_request", "invalid Chat function tools or tool selection", 400) }
 	var selection string
 	functionChoice := false
+	var allowedTools map[string]bool
 	if raw, exists := body["tool_choice"]; exists {
 		if json.Unmarshal(raw, &selection) != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			var choice struct {
-				Type     string `json:"type"`
-				Function struct {
+				Type                   string `json:"type"`
+				Name                   string `json:"name"`
+				Mode                   string `json:"mode"`
+				DisableParallelToolUse bool   `json:"disable_parallel_tool_use"`
+				Function               struct {
 					Name string `json:"name"`
 				} `json:"function"`
+				Tools []struct {
+					Name     string `json:"name"`
+					Function struct {
+						Name string `json:"name"`
+					} `json:"function"`
+				} `json:"tools"`
 			}
 			if json.Unmarshal(raw, &choice) != nil {
 				return nil, invalid()
 			}
+			if choice.DisableParallelToolUse {
+				body["parallel_tool_calls"] = json.RawMessage("false")
+			}
 			switch strings.ToLower(strings.TrimSpace(choice.Type)) {
 			case "none", "auto", "required":
 				selection = strings.ToLower(strings.TrimSpace(choice.Type))
+			case "any":
+				selection = "required"
+			case "tool":
+				functionChoice = true
+				selection = strings.TrimSpace(choice.Name)
+				if selection == "" {
+					selection = strings.TrimSpace(choice.Function.Name)
+				}
+				if selection == "" {
+					return nil, invalid()
+				}
 			case "function":
 				functionChoice = true
 				selection = strings.TrimSpace(choice.Function.Name)
 				if selection == "" {
+					return nil, invalid()
+				}
+			case "allowed_tools":
+				allowedTools = make(map[string]bool, len(choice.Tools))
+				for _, t := range choice.Tools {
+					name := strings.TrimSpace(t.Name)
+					if name == "" {
+						name = strings.TrimSpace(t.Function.Name)
+					}
+					if name != "" {
+						allowedTools[name] = true
+					}
+				}
+				mode := strings.ToLower(strings.TrimSpace(choice.Mode))
+				switch mode {
+				case "", "auto":
+					selection = "auto"
+				case "required", "any":
+					selection = "required"
+				default:
 					return nil, invalid()
 				}
 			default:
@@ -131,6 +175,22 @@ func fitChatTools(body map[string]json.RawMessage, messages []chatMessage) (map[
 		if json.Unmarshal(raw, &tools) != nil {
 			return nil, invalid()
 		}
+	}
+	if allowedTools != nil && len(tools) > 0 {
+		filtered := make([]map[string]json.RawMessage, 0, len(tools))
+		for _, tool := range tools {
+			var function map[string]json.RawMessage
+			var name string
+			if json.Unmarshal(tool["function"], &function) == nil && function != nil && json.Unmarshal(function["name"], &name) == nil && allowedTools[name] {
+				filtered = append(filtered, tool)
+			}
+		}
+		tools = filtered
+		encoded, err := json.Marshal(tools)
+		if err != nil {
+			return nil, invalid()
+		}
+		body["tools"] = encoded
 	}
 	if len(tools) == 0 {
 		if _, exists := body["tool_choice"]; exists {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"maps"
@@ -56,6 +57,35 @@ func safeValue(value string) bool {
 	return !strings.ContainsAny(value, "\r\n\x00")
 }
 
+func safeDomainValue(value string) bool {
+	if value == "" {
+		return true
+	}
+	return safeValue(value) && !strings.ContainsAny(value, ":/@\\?#")
+}
+
+func jwtExpiryMilli(token string) int64 {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return 0
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return 0
+	}
+	var claims struct {
+		Exp float64 `json:"exp"`
+	}
+	if json.Unmarshal(payload, &claims) != nil || claims.Exp <= 0 {
+		return 0
+	}
+	// Accept seconds (normal JWT) or milliseconds.
+	if claims.Exp > 1e12 {
+		return int64(claims.Exp)
+	}
+	return int64(claims.Exp * 1000)
+}
+
 func requestDomain(chosen site, domain string) string {
 	if domain != "" {
 		return domain
@@ -64,17 +94,26 @@ func requestDomain(chosen site, domain string) string {
 }
 
 func (t tokenData) valid() bool {
-	return strings.TrimSpace(t.AccessToken) != "" && safeValue(t.AccessToken) && safeValue(t.RefreshToken) && safeValue(t.Domain) && safeValue(t.TokenType) &&
-		(t.ExpiresAt > 0 || (t.ExpiresIn > 0 && t.ExpiresIn <= int64((100*365*24*time.Hour)/time.Second))) &&
+	hasExpiry := t.ExpiresAt > 0 || (t.ExpiresIn > 0 && t.ExpiresIn <= int64((100*365*24*time.Hour)/time.Second)) || jwtExpiryMilli(t.AccessToken) > 0
+	return strings.TrimSpace(t.AccessToken) != "" && safeValue(t.AccessToken) && safeValue(t.RefreshToken) && safeDomainValue(t.Domain) && safeValue(t.TokenType) &&
+		hasExpiry &&
 		t.RefreshExpiresAt >= 0 && t.RefreshExpiresIn >= 0 && t.RefreshExpiresIn <= int64((100*365*24*time.Hour)/time.Second)
 }
 
 func (t *tokenData) resolveExpiry(now time.Time) {
 	if t.ExpiresAt <= 0 {
-		t.ExpiresAt = now.Add(time.Duration(t.ExpiresIn) * time.Second).UnixMilli()
+		if t.ExpiresIn > 0 {
+			t.ExpiresAt = now.Add(time.Duration(t.ExpiresIn) * time.Second).UnixMilli()
+		} else if exp := jwtExpiryMilli(t.AccessToken); exp > 0 {
+			t.ExpiresAt = exp
+		}
 	}
-	if t.RefreshExpiresAt <= 0 && t.RefreshExpiresIn > 0 {
-		t.RefreshExpiresAt = now.Add(time.Duration(t.RefreshExpiresIn) * time.Second).UnixMilli()
+	if t.RefreshExpiresAt <= 0 {
+		if t.RefreshExpiresIn > 0 {
+			t.RefreshExpiresAt = now.Add(time.Duration(t.RefreshExpiresIn) * time.Second).UnixMilli()
+		} else if exp := jwtExpiryMilli(t.RefreshToken); exp > 0 {
+			t.RefreshExpiresAt = exp
+		}
 	}
 }
 
@@ -175,9 +214,14 @@ type credential struct {
 	ModelSnapshot         *modelSnapshot `json:"model_snapshot"`
 	ModelDiscoveryFailure string         `json:"model_discovery_failure"`
 	Generation            string         `json:"credential_generation"`
+	DeviceID              string         `json:"device_id,omitempty"`
 }
 
 func makeAuth(chosen site, token tokenData, who account, ent enterpriseAccount) (AuthData, error) {
+	return makeAuthWithDeviceID(chosen, token, who, ent, "")
+}
+
+func makeAuthWithDeviceID(chosen site, token tokenData, who account, ent enterpriseAccount, deviceID string) (AuthData, error) {
 	person := who.Nickname
 	if person == "" {
 		person = who.PhoneNumber
@@ -196,12 +240,17 @@ func makeAuth(chosen site, token tokenData, who account, ent enterpriseAccount) 
 		}
 		person += " · " + name
 	}
+	devID := strings.ToLower(strings.TrimSpace(deviceID))
+	if devID == "" {
+		devID = randomDeviceUUID()
+	}
 	stored := credential{
 		Provider: provider, Type: provider, CredentialType: "browser", Version: credentialVersion,
 		Site: chosen.id, UID: strings.TrimSpace(who.UID), EnterpriseID: ent.id,
 		DisplayName: person, AccessToken: token.AccessToken, RefreshToken: token.RefreshToken,
 		Domain: token.Domain, TokenType: token.TokenType, ExpiresAt: time.UnixMilli(token.ExpiresAt).UTC(),
 		Generation: rand.Text(),
+		DeviceID:   devID,
 	}
 	if token.RefreshExpiresAt > 0 {
 		expires := time.UnixMilli(token.RefreshExpiresAt).UTC()
@@ -319,11 +368,12 @@ func preserveLoginFileName(auth AuthData, callbackID string, call func(string, [
 	if err != nil || json.Unmarshal(reply, &envelope) != nil || !envelope.OK || len(envelope.Result.Files) == 0 {
 		return AuthData{}, failure("host_auth_unavailable", "cannot read authentication metadata from the CPA host", 503)
 	}
-	var files []struct{ ID, Name, Provider, Type string }
+	var files []struct{ ID, AuthIndex, Name, Provider, Type string }
 	if json.Unmarshal(envelope.Result.Files, &files) != nil {
 		return AuthData{}, failure("invalid_host_auth", "CPA returned invalid authentication metadata", 502)
 	}
 	name := ""
+	existingIndex := ""
 	conflict := false
 	for _, file := range files {
 		if file.ID != auth.ID {
@@ -336,20 +386,32 @@ func preserveLoginFileName(auth AuthData, callbackID string, call func(string, [
 			return AuthData{}, failure("invalid_host_auth", "CPA returned an ambiguous WorkBuddy credential filename", 502)
 		}
 		name = file.Name
+		existingIndex = file.AuthIndex
 	}
 	if name == "" && conflict {
 		return AuthData{}, failure("credential_name_conflict", "CPA already owns the proposed credential filename", 409)
-	}
-	if name == "" || name == auth.FileName {
-		return auth, nil
 	}
 	var stored credential
 	if json.Unmarshal(auth.StorageJSON, &stored) != nil {
 		return AuthData{}, failure("internal_error", "cannot read the login credential filename", 500)
 	}
-	stored.FileName = name
-	auth.FileName = name
-	auth.Metadata["file_name"] = name
+	changed := false
+	if existingIndex != "" {
+		if existingRec, gErr := hostAuthGet(call, existingIndex); gErr == nil && strings.TrimSpace(existingRec.Stored.DeviceID) != "" && stored.DeviceID != existingRec.Stored.DeviceID {
+			stored.DeviceID = strings.ToLower(strings.TrimSpace(existingRec.Stored.DeviceID))
+			auth.Metadata["device_id"] = stored.DeviceID
+			changed = true
+		}
+	}
+	if name != "" && name != auth.FileName {
+		stored.FileName = name
+		auth.FileName = name
+		auth.Metadata["file_name"] = name
+		changed = true
+	}
+	if !changed {
+		return auth, nil
+	}
 	auth.StorageJSON, err = json.Marshal(stored)
 	if err != nil {
 		return AuthData{}, failure("internal_error", "cannot encode the canonical credential filename", 500)
@@ -435,14 +497,11 @@ const (
 	workbuddyAIElectronVersion = "37.10.3"
 )
 
-// workbuddyAICheckinUserAgent matches WorkBuddy AI desktop 5.12.5's Electron
-// user agent for the check-in meter calls.
+// workbuddyAICheckinUserAgent always uses a coherent macOS Electron UA so
+// international check-in matches the virtual macOS arm64 desktop profile
+// regardless of whether CPA runs on a Linux server.
 func workbuddyAICheckinUserAgent() string {
-	osName := "Windows NT 10.0; Win64; x64"
-	if runtime.GOOS == "darwin" {
-		osName = "Macintosh; Intel Mac OS X 10_15_7"
-	}
-	return "Mozilla/5.0 (" + osName + ") AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/" + workbuddyAIAppVersion + " workbuddy-ai/" + workbuddyAIAppVersion + " Chrome/" + workbuddyAIElectronChrome + " Electron/" + workbuddyAIElectronVersion + " Safari/537.36"
+	return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/" + workbuddyAIAppVersion + " workbuddy-ai/" + workbuddyAIAppVersion + " Chrome/" + workbuddyAIElectronChrome + " Electron/" + workbuddyAIElectronVersion + " Safari/537.36"
 }
 
 // RequestHeaders binds authenticated requests to this persisted identity. Host
@@ -471,18 +530,25 @@ func (auth AuthData) RequestHeaders() (map[string][]string, error) {
 		return nil, failure("identity_mismatch", "credential scope does not match the selected account", 400)
 	}
 	av := defaultAppVersionForSite(chosen.id)
+	product := "WorkBuddy"
+	if chosen.id == "workbuddy-ai" {
+		product = "workbuddy-ai"
+	}
 	headers := map[string][]string{
-		"Authorization":    {"Bearer " + stored.AccessToken},
-		"X-User-Id":        {stored.UID},
-		"X-Domain":         {requestDomain(chosen, stored.Domain)},
-		"User-Agent":       {"WorkBuddy/" + av + " " + chosen.appName + "/" + av + " CLI/" + cliVersion},
-		"X-Requested-With": {"XMLHttpRequest"},
-		"X-Product":        {"SaaS"},
-		"X-IDE-Type":       {"WorkBuddy"},
-		"X-Agent-Intent":   {"craft"},
-		"X-Agent-Purpose":  {"conversation"},
-		"X-IDE-Name":       {"WorkBuddy"},
-		"X-IDE-Version":    {av},
+		"Authorization":     {"Bearer " + stored.AccessToken},
+		"X-User-Id":         {stored.UID},
+		"X-Domain":          {requestDomain(chosen, stored.Domain)},
+		"User-Agent":        {"WorkBuddy/" + av + " " + chosen.appName + "/" + av + " CLI/" + cliVersion},
+		"X-Requested-With":  {"XMLHttpRequest"},
+		"X-Product":         {"SaaS"},
+		"X-IDE-Type":        {"WorkBuddy"},
+		"X-Agent-Intent":    {"craft"},
+		"X-Agent-Purpose":   {"conversation"},
+		"X-IDE-Name":        {"WorkBuddy"},
+		"X-IDE-Version":     {av},
+		"X-Client-Version":  {av},
+		"X-Client-Platform": {"macos"},
+		"X-Client-Product":  {product},
 	}
 	if stored.EnterpriseID != "" {
 		headers["X-Enterprise-Id"] = []string{stored.EnterpriseID}

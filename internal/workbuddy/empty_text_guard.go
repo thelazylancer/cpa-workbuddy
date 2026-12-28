@@ -73,6 +73,48 @@ func isEmptyTextField(raw json.RawMessage) bool {
 	return false
 }
 
+// cleanEmptyChatTurns drops empty system turns and empty assistant turns that
+// have neither tool_calls nor non-empty reasoning strings (preventing 400/11151
+// on strict models such as kimi-k3.2-flash). Pure-thinking assistant turns are
+// preserved with content normalized to null when content was [].
+func cleanEmptyChatTurns(messages []chatMessage) []chatMessage {
+	if len(messages) == 0 {
+		return messages
+	}
+	out := make([]chatMessage, 0, len(messages))
+	for _, msg := range messages {
+		if msg.role == "system" && isChatContentVisiblyEmpty(msg.fields["content"]) {
+			continue
+		}
+		if msg.role == "assistant" {
+			hasTools := hasChatToolCalls(msg.fields) || nonemptyChatValue(msg.fields["function_call"])
+			hasReason := hasNonEmptyReasoningString(msg.fields)
+			if isChatContentVisiblyEmpty(msg.fields["content"]) {
+				if !hasTools && !hasReason {
+					continue
+				}
+				trimmed := bytes.TrimSpace(msg.fields["content"])
+				if len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']' {
+					msg.fields["content"] = json.RawMessage("null")
+				}
+			}
+		}
+		out = append(out, msg)
+	}
+	return out
+}
+
+func isChatContentVisiblyEmpty(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`)) {
+		return true
+	}
+	if len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']' {
+		return len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0
+	}
+	return false
+}
+
 // fillSniffedEmptyTextString performs byte-exact span replacement inside a
 // JSON array string so large integers, Unicode escapes, and key order survive.
 func fillSniffedEmptyTextString(content string) (string, bool) {

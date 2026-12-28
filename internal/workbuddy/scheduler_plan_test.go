@@ -81,15 +81,15 @@ func TestNextDailyWindowUsesAnchorDateAcrossMidnight(t *testing.T) {
 			t.Errorf("anchor %s, finished %q: got %+v; want %s [%v, %v]", tc.anchor, tc.finished, w, tc.wantDay, tc.wantStart, tc.wantEnd)
 		}
 	}
-	// A DST transition must not shift the next day's 09:00 anchor.
+	// Windows are always anchored in UTC+8 Beijing time regardless of input timezone.
 	newYork, err := time.LoadLocation("America/New_York")
 	if err != nil {
 		t.Fatal(err)
 	}
 	now = time.Date(2026, 3, 7, 15, 0, 0, 0, newYork)
 	w := nextDailyWindow(now, "09:00", "")
-	want := time.Date(2026, 3, 8, 6, 0, 0, 0, newYork)
+	want := time.Date(2026, 3, 8, 6, 0, 0, 0, beijingLocation)
 	if !w.start.Equal(want) || w.end.Sub(w.start) != 6*time.Hour {
-		t.Errorf("DST rollover: got %+v, want six-hour window starting at %v", w, want)
+		t.Errorf("Beijing-anchored rollover: got %+v, want six-hour window starting at %v", w, want)
 	}
 }

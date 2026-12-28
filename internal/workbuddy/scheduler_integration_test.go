@@ -18,8 +18,8 @@ func TestAutomaticDailyActionsSpreadAcrossAccounts(t *testing.T) {
 		defer s.Close()
 		start := schedulerTestMidnight()
 		h := newFakeHostHarness(t, []workbuddy.AuthData{
-			parsedIdentity(t, "workbuddy", ""), parsedIdentity(t, "workbuddy", "cn-team"),
-			parsedIdentity(t, "workbuddy-ai", ""), parsedIdentity(t, "workbuddy", "disabled"),
+			parsedIdentity(t, "workbuddy", ""), parsedIdentityUID(t, "workbuddy", "person-2", ""),
+			parsedIdentity(t, "workbuddy-ai", ""), parsedIdentityUID(t, "workbuddy", "person-disabled", ""),
 		})
 		h.files[3]["disabled"] = true
 		var probes []time.Time
@@ -70,7 +70,7 @@ func TestAutomaticDailyActionsCheckStatusAfterRestart(t *testing.T) {
 				if submissions != 0 {
 					return 200, []byte(`{"code":0,"data":{"active":true,"today_checked_in":true}}`)
 				}
-				return 200, []byte(`{"code":0,"data":{"active":true}}`)
+				return 200, []byte(`{"code":0,"data":{"active":true,"today_checked_in":false}}`)
 			case strings.HasSuffix(reqURL, "/daily-checkin"):
 				submissions++
 				return 200, []byte(`{"code":0,"data":{"credit":100}}`)
@@ -109,7 +109,7 @@ func TestAutomaticDailyActionsDeduplicateAliasesAndRollOver(t *testing.T) {
 			switch {
 			case strings.HasSuffix(reqURL, "/checkin-activity-status"):
 				probes.Add(1)
-				return 200, []byte(`{"code":0,"data":{"active":true}}`)
+				return 200, []byte(`{"code":0,"data":{"active":true,"today_checked_in":false}}`)
 			case strings.HasSuffix(reqURL, "/daily-checkin"):
 				submissions.Add(1)
 				return 200, []byte(`{"code":0,"data":{"credit":100}}`)
@@ -156,7 +156,7 @@ func TestAutomaticDailyActionsRespectAccountsDisabledAfterPlanning(t *testing.T)
 		s := workbuddy.New()
 		defer s.Close()
 		h := newFakeHostHarness(t, []workbuddy.AuthData{
-			parsedIdentity(t, "workbuddy", ""), parsedIdentity(t, "workbuddy", "team"),
+			parsedIdentity(t, "workbuddy", ""), parsedIdentityUID(t, "workbuddy", "person-2", ""),
 		})
 		probes := 0
 		h.handler = func(_, reqURL string, _ []byte) (int, []byte) {
@@ -188,7 +188,7 @@ func TestAutomaticDailyActionsRecordLastRunBeforeWindowEnds(t *testing.T) {
 		s := workbuddy.New()
 		defer s.Close()
 		h := newFakeHostHarness(t, []workbuddy.AuthData{
-			parsedIdentity(t, "workbuddy", ""), parsedIdentity(t, "workbuddy", "team"),
+			parsedIdentity(t, "workbuddy", ""), parsedIdentityUID(t, "workbuddy", "person-2", ""),
 		})
 		var probes, submissions int
 		h.handler = func(_, reqURL string, _ []byte) (int, []byte) {

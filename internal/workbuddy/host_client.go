@@ -228,6 +228,18 @@ func hostAuthSaveCredential(call func(string, []byte) ([]byte, error), rec hostA
 	if call == nil || strings.TrimSpace(rec.FileName) == "" {
 		return nil
 	}
+	// Generation guard: abort persisting an in-flight refresh if a concurrent
+	// re-login has replaced the stored credential generation on disk.
+	if rec.AuthIndex != "" && rec.Stored.Generation != "" {
+		if current, gErr := hostAuthGet(call, rec.AuthIndex); gErr == nil &&
+			current.Stored.Generation != "" && current.Stored.Generation != rec.Stored.Generation {
+			emitHostLog(call, "", "warn", "WorkBuddy skipped stale credential save after concurrent re-login", map[string]any{
+				"auth_index": rec.AuthIndex,
+				"auth_id":    rec.Auth.ID,
+			})
+			return nil
+		}
+	}
 	baseMap := make(map[string]any)
 	if len(bytes.TrimSpace(rec.RawJSON)) > 0 {
 		if err := json.Unmarshal(rec.RawJSON, &baseMap); err != nil {

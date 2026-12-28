@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -94,7 +93,7 @@ func TestChatRequestUsesCredentialSiteAndResolvedModel(t *testing.T) {
 	for _, tc := range []struct {
 		site, model, upstreamModel, endpoint, agent, ideType, ideVersion, agentRuntime, stainlessVersion string
 	}{
-		{"workbuddy", "wb/glm-5.3", "glm-5.3", "https://copilot.tencent.com/v2/chat/completions", "CLI/2.191.3 CodeBuddy/2.191.3", "CLI", "2.191.3", "other", "v24.21.0"},
+		{"workbuddy", "wb/glm-5.3", "glm-5.3", "https://copilot.tencent.com/v2/chat/completions", "CLI/2.192.0 CodeBuddy/2.192.0", "CLI", "2.192.0", "other", "v24.21.0"},
 		{"workbuddy-ai", "wb-ai/custom-organization/deployed-model-2026", "custom-organization/deployed-model-2026", "https://www.workbuddy.ai/v2/chat/completions", "WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0", "WorkBuddy", "5.13.4", "local-agent", "v22.21.1"},
 		{"workbuddy-ai", "wb-ai/claude-sonnet-4", "claude-sonnet-4", "https://www.workbuddy.ai/v2/chat/completions", "WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0", "WorkBuddy", "5.13.4", "local-agent", "v22.21.1"},
 	} {
@@ -123,19 +122,12 @@ func TestChatRequestUsesCredentialSiteAndResolvedModel(t *testing.T) {
 					t.Errorf("header %s = %v, want %q", key, got, want)
 				}
 			}
-			osName := map[string]string{"windows": "Windows", "linux": "Linux", "darwin": "MacOS", "freebsd": "FreeBSD", "openbsd": "OpenBSD", "android": "Android"}[runtime.GOOS]
-			if osName == "" {
-				osName = "Other:" + runtime.GOOS
-			}
-			arch := map[string]string{"amd64": "x64", "arm64": "arm64", "arm": "arm", "386": "x32"}[runtime.GOARCH]
-			if arch == "" {
-				arch = "other:" + runtime.GOARCH
-			}
+			osName, arch := "MacOS", "arm64"
 			if tc.site == "workbuddy" {
 				osName, arch = "Linux", "x64"
 			}
 			if sent.Headers["X-Stainless-OS"][0] != osName || sent.Headers["X-Stainless-Arch"][0] != arch {
-				t.Error("SDK runtime attribution differs from actual OS and architecture")
+				t.Errorf("SDK runtime attribution got %s/%s, want %s/%s", sent.Headers["X-Stainless-OS"][0], sent.Headers["X-Stainless-Arch"][0], osName, arch)
 			}
 			body := requestProtocolBody(t, sent)
 			for key, want := range map[string]string{

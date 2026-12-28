@@ -9,12 +9,16 @@ import (
 )
 
 func parsedIdentity(t *testing.T, site, enterprise string) workbuddy.AuthData {
+	return parsedIdentityUID(t, site, "person", enterprise)
+}
+
+func parsedIdentityUID(t *testing.T, site, uid, enterprise string) workbuddy.AuthData {
 	t.Helper()
 	s := workbuddy.New()
 	defer s.Close()
 	raw, err := json.Marshal(map[string]any{
 		"provider": "workbuddy", "type": "workbuddy", "credential_type": "browser", "version": 1,
-		"site": site, "uid": "person", "enterprise_id": enterprise,
+		"site": site, "uid": uid, "enterprise_id": enterprise,
 		"display_name": "Person", "access_token": "fixture-browser-access", "expires_at": "2030-01-01T00:00:00Z",
 	})
 	if err != nil {

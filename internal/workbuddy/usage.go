@@ -214,10 +214,39 @@ func (u *usageTracker) reset() {
 	}
 }
 
+const maxSafeUsageValue = 1e12
+
+func clampUsageTokens(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	if v > maxSafeUsageValue {
+		return maxSafeUsageValue
+	}
+	return v
+}
+
+func clampUsageCredits(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	if v > maxSafeUsageValue {
+		return maxSafeUsageValue
+	}
+	return v
+}
+
 func (u *usageTracker) record(ev UsageEvent) {
 	if u == nil {
 		return
 	}
+	ev.Usage.InputTokens = clampUsageTokens(ev.Usage.InputTokens)
+	ev.Usage.OutputTokens = clampUsageTokens(ev.Usage.OutputTokens)
+	ev.Usage.CachedTokens = clampUsageTokens(ev.Usage.CachedTokens)
+	ev.Usage.TotalTokens = clampUsageTokens(ev.Usage.TotalTokens)
+	ev.Usage.UpstreamCredit = clampUsageCredits(ev.Usage.UpstreamCredit)
+	ev.CreditFactor = clampUsageCredits(ev.CreditFactor)
+	ev.EstimatedCredits = clampUsageCredits(ev.EstimatedCredits)
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
 	}

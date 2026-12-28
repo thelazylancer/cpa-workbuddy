@@ -3,12 +3,12 @@ package workbuddy
 import (
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,11 +16,11 @@ import (
 
 const (
 	deviceTokenCacheTTL = 5 * time.Second
-	maxDeviceTokenBytes = 65536
+	maxDeviceTokenBytes = 131072
 )
 
-// validDeviceToken accepts single-line visible ASCII (0x21..0x7E) up to 64 KiB.
-// Real 5.13.x TuringShieldSDK v3 tokens can reach 22-30 KiB.
+// validDeviceToken accepts single-line visible ASCII (0x21..0x7E) up to 128 KiB.
+// Real 5.13.x TuringShieldSDK v3 tokens on Windows can reach 28-38 KiB.
 func validDeviceToken(tok string) bool {
 	if len(tok) == 0 || len(tok) > maxDeviceTokenBytes {
 		return false
@@ -87,7 +87,7 @@ func (s *Service) resolveDeviceToken(uid string) string {
 	return s.resolveDeviceTokenForSite("workbuddy", uid)
 }
 
-// resolveDeviceTokenForSite checks DeviceTokenPath first (5s TTL, 4 KiB guard,
+// resolveDeviceTokenForSite checks DeviceTokenPath first (5s TTL, 128 KiB guard,
 // no cross-UID fallback in directory mode) and falls back to static DeviceToken.
 // International WorkBuddy AI receives tokens only when device_token_intl is true.
 func (s *Service) resolveDeviceTokenForSite(siteID, uid string) string {
@@ -191,19 +191,9 @@ func (s *Service) applyOutboundIdentity(chosen site, stored credential, headers 
 	if chatHeader(headers, "X-B3-Sampled") == "" {
 		headers["X-B3-Sampled"] = []string{"1"}
 	}
-	if stored.UID != "" {
-		headers["X-Auth-Method"] = []string{"bearer"}
-		info := map[string]string{
-			"uin":          stored.UID,
-			"token_source": "bearer",
-		}
-		if stored.EnterpriseID != "" {
-			info["owner_uin"] = stored.EnterpriseID
-		}
-		if encoded, err := json.Marshal(info); err == nil {
-			headers["X-Userinfo"] = []string{base64.StdEncoding.EncodeToString(encoded)}
-		}
-	}
+	// Official 5.13.2/5.13.4 desktop clients do not send headless SDK headers.
+	delete(headers, "X-Auth-Method")
+	delete(headers, "X-Userinfo")
 
 	cfg := s.Config()
 	if chosen.id == "workbuddy" && !isMessages && s.effectiveCNOutboundProfile() == CNOutboundProfileLinuxCLI {
@@ -231,12 +221,48 @@ func (s *Service) applyOutboundIdentity(chosen site, stored credential, headers 
 		headers["X-Stainless-Arch"] = []string{"x64"}
 		headers["X-Stainless-Package-Version"] = []string{stainlessPackageVersion}
 		headers["X-Stainless-Runtime-Version"] = []string{"v24.21.0"}
-		delete(headers, "X-Device-Token")
-		delete(headers, "X-Device-Token-Error")
+		// Official CLI 2.192.0 integrates TuringShield; forward X-Device-Token
+		// only when explicitly configured/resolved, otherwise omit cleanly.
+		if tok := s.resolveDeviceTokenForSite(chosen.id, stored.UID); tok != "" {
+			headers["X-Device-Token"] = []string{tok}
+		} else {
+			delete(headers, "X-Device-Token")
+			delete(headers, "X-Device-Token-Error")
+		}
 		return
 	}
 
 	s.applyVersionOverrides(chosen, headers)
+	av := defaultAppVersionForSite(chosen.id)
+	if v := strings.TrimSpace(cfg.ClientAppVersion); v != "" {
+		av = v
+	}
+	product := "WorkBuddy"
+	if chosen.id == "workbuddy-ai" {
+		product = "workbuddy-ai"
+	}
+	headers["X-Client-Version"] = []string{av}
+	headers["X-Client-Platform"] = []string{"macos"}
+	headers["X-Client-Product"] = []string{product}
+	headers["X-Agent-Core"] = []string{"agent-cli"}
+	headers["X-Feature-Module"] = []string{""}
+	if chosen.id == "workbuddy-ai" || stored.EnterpriseID != "" {
+		headers["X-Private-Data"] = []string{"true"}
+	} else {
+		headers["X-Private-Data"] = []string{"false"}
+	}
+	if chatHeader(headers, "baggage") == "" {
+		convID := chatHeader(headers, "X-Conversation-ID")
+		turnID := chatHeader(headers, "X-Conversation-Request-ID")
+		promptReqID := randomHexBytes(16)
+		sendMs := strconv.FormatInt(time.Now().UnixMilli(), 10)
+		headers["baggage"] = []string{
+			"buddyId=,buddyName=,workbuddy.prompt_request_id=" + promptReqID +
+				",workbuddy.client_send_time=" + sendMs +
+				",codebuddy.session_id=" + convID +
+				",workbuddy.client_platform=pc,codebuddy.conversation_request_id=" + turnID,
+		}
+	}
 	if tok := s.resolveDeviceTokenForSite(chosen.id, stored.UID); tok != "" {
 		headers["X-Device-Token"] = []string{tok}
 	}

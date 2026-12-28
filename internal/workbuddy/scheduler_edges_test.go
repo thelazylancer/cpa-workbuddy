@@ -103,7 +103,7 @@ func schedulerCheckinResponse(url string, probes, submissions *int, failFirstPro
 		if *probes == 1 && failFirstProbe {
 			return 503, []byte(`{"error":"unavailable"}`)
 		}
-		return 200, []byte(`{"code":0,"data":{"active":true}}`)
+		return 200, []byte(`{"code":0,"data":{"active":true,"today_checked_in":false}}`)
 	case strings.HasSuffix(url, "/daily-checkin"):
 		(*submissions)++
 		return 200, []byte(`{"code":0,"data":{"credit":100}}`)

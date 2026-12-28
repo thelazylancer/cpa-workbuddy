@@ -223,6 +223,14 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 			StreamID   string              `json:"stream_id"`
 		}
 		if err := hostRPC(call, "host.http.do_stream", prepared.request, &opened); err != nil {
+			s.usage.record(UsageEvent{
+				AuthIndex: req.AuthID,
+				Site:      reqSiteID,
+				Model:     prepared.upstreamModel,
+				Streaming: streaming,
+				Status:    "error",
+				Error:     "upstream transport error: " + sanitizeLogError(err.Error()),
+			})
 			var wbErr *Error
 			if allowAdvance && errors.As(err, &wbErr) && shouldAdvanceFallback(wbErr, hasRemainingFree) {
 				return nil, err, true
@@ -445,6 +453,14 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 		downstreamID := req.StreamID
 		go func() {
 			defer finish()
+			defer func() {
+				if r := recover(); r != nil {
+					panicErr := failure("internal_error", "WorkBuddy stream handler panicked", 500)
+					_ = lease.closeDownstream(panicErr)
+					_ = cleanup()
+					lease.reportCleanup("stream_panic", panicErr)
+				}
+			}()
 			var streamUsage TokenUsage
 			var tracker *streamResumeTracker
 			if resumeEnabled && len(resumeBody) > 0 {

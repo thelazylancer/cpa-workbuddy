@@ -38,7 +38,8 @@ type DashboardAccount struct {
 	RefreshExpAt  *time.Time         `json:"refresh_expires_at,omitempty"`
 	TokenExpired  bool               `json:"token_expired"`
 	Quota         *QuotaSnapshot     `json:"quota,omitempty"`
-	DailyStatus   *DailyActionResult `json:"daily_status,omitempty"`
+	DailyStatus    *DailyActionResult    `json:"daily_status,omitempty"`
+	Session        *SessionPresenceState `json:"session,omitempty"`
 	// ModelCooldowns lists model-scoped usage windows that have not reopened yet.
 	ModelCooldowns []ModelCooldown `json:"model_cooldowns,omitempty"`
 	Error          string          `json:"error,omitempty"`
@@ -248,6 +249,36 @@ func (s *Service) HandleManagement(ctx context.Context, callbackID string, call 
 		}
 		return jsonManagementResult(http.StatusOK, map[string]any{"results": results})
 
+	case method == http.MethodPost && path == base+"/session/status":
+		var req struct {
+			AuthIndex string `json:"auth_index"`
+		}
+		if err := decode(body, &req); err != nil {
+			return ManagementResult{}, err
+		}
+		idx := strings.TrimSpace(req.AuthIndex)
+		if idx == "" {
+			return ManagementResult{}, failure("invalid_request", "auth_index is required", 400)
+		}
+		rec, err := hostAuthGet(call, idx)
+		if err != nil {
+			return ManagementResult{}, err
+		}
+		st, pErr := s.checkSessionStatus(ctx, rec.Auth.ID, rec.Site, rec.Stored, callbackID, call)
+		if pErr != nil && st.HTTPStatus == 0 {
+			return ManagementResult{}, failure("upstream_error", sanitizeLogError(pErr.Error()), 502)
+		}
+		return jsonManagementResult(http.StatusOK, map[string]any{
+			"status":  st,
+			"session": s.sessionPresenceSnapshot(rec.Auth.ID),
+			"error": func() string {
+				if pErr != nil {
+					return sanitizeLogError(pErr.Error())
+				}
+				return ""
+			}(),
+		})
+
 	case method == http.MethodGet && path == base+"/settings":
 		return jsonManagementResult(http.StatusOK, map[string]any{
 			"config":    s.Config(),
@@ -372,6 +403,7 @@ func (s *Service) buildDashboard(ctx context.Context, callbackID string, call fu
 				item.Quota = cached.Quota
 				item.DailyStatus = cached.DailyStatus
 			}
+			item.Session = s.sessionPresenceSnapshot(e.ID)
 			item.ModelCooldowns = s.modelCooldownsFor(e.ID, e.AuthIndex)
 			if rErr == nil && validModelSnapshot(rec.Stored.ModelSnapshot, rec.Auth.ID, rec.Site.id) {
 				exposed := rec.Stored.ModelSnapshot.Models

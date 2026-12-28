@@ -115,12 +115,13 @@ func TestStandaloneJSONConfigPersistence(t *testing.T) {
 	defer s1.Close()
 
 	want := workbuddy.PluginConfig{
-		CNModelPrefix:        false,
-		IntlModelPrefix:      true,
-		AutoCheckinEnabled:   false,
-		AutoCheckinTime:      "07:45",
-		MinCreditThreshold:   5,
-		QuotaGuardTTLSeconds: 120,
+		CNModelPrefix:           false,
+		IntlModelPrefix:         true,
+		AutoCheckinEnabled:      false,
+		AutoCheckinTime:         "07:45",
+		MinCreditThreshold:      5,
+		QuotaGuardTTLSeconds:    120,
+		SessionHeartbeatMinutes: workbuddy.DefaultSessionHeartbeatMinutes,
 	}
 	if err := s1.UpdateConfig(want); err != nil {
 		t.Fatalf("UpdateConfig failed: %v", err)
@@ -306,7 +307,7 @@ func TestCNIntlCheckinAndQuotaRPC(t *testing.T) {
 	h.handler = func(method, reqURL string, body []byte) (int, []byte) {
 		intl := strings.Contains(reqURL, "www.workbuddy.ai")
 		switch {
-		case strings.HasSuffix(reqURL, "/v2/billing/meter/checkin-activity-status"):
+		case strings.HasSuffix(reqURL, "/v2/billing/meter/checkin-activity-status"), strings.HasSuffix(reqURL, "/billing/meter/checkin-activity-status"):
 			if intl {
 				if intlChecked {
 					return 200, []byte(`{"code":0,"data":{"active":true,"today_checked_in":true,"today_credit":50,"daily_credit":50}}`)
@@ -368,7 +369,7 @@ func TestCNIntlCheckinAndQuotaRPC(t *testing.T) {
 		ua := strings.Join(req.Headers["User-Agent"], "")
 		cn := strings.Contains(req.URL, "copilot.tencent.com")
 		intl := strings.Contains(req.URL, "www.workbuddy.ai")
-		checkinPath := strings.HasSuffix(req.URL, "/v2/billing/meter/checkin-activity-status") || strings.HasSuffix(req.URL, "/v2/billing/meter/daily-checkin")
+		checkinPath := strings.HasSuffix(req.URL, "/v2/billing/meter/checkin-activity-status") || strings.HasSuffix(req.URL, "/billing/meter/checkin-activity-status") || strings.HasSuffix(req.URL, "/v2/billing/meter/daily-checkin")
 		if checkinPath {
 			switch {
 			case cn:
@@ -505,7 +506,7 @@ func TestCheckinDoesNotFabricateMissingCredit(t *testing.T) {
 	h := newFakeHostHarness(t, []workbuddy.AuthData{intlAuth})
 	h.handler = func(method, reqURL string, body []byte) (int, []byte) {
 		switch {
-		case strings.HasSuffix(reqURL, "/v2/billing/meter/checkin-activity-status"):
+		case strings.HasSuffix(reqURL, "/billing/meter/checkin-activity-status"):
 			return 200, []byte(`{"code":0,"data":{"active":true,"today_checked_in":false}}`)
 		case strings.HasSuffix(reqURL, "/v2/billing/meter/daily-checkin"):
 			return 200, []byte(`{"code":0,"data":{}}`)
@@ -530,7 +531,7 @@ func TestIntlCheckinRetriesTransientClaimFailure(t *testing.T) {
 	claimCalls := 0
 	h.handler = func(method, reqURL string, body []byte) (int, []byte) {
 		switch {
-		case strings.HasSuffix(reqURL, "/v2/billing/meter/checkin-activity-status"):
+		case strings.HasSuffix(reqURL, "/billing/meter/checkin-activity-status"):
 			return 200, []byte(`{"code":0,"data":{"active":true,"today_checked_in":false,"daily_credit":50}}`)
 		case strings.HasSuffix(reqURL, "/v2/billing/meter/daily-checkin"):
 			claimCalls++
@@ -558,7 +559,7 @@ func TestIntlCheckin401RequiresOfficialClient(t *testing.T) {
 	h := newFakeHostHarness(t, []workbuddy.AuthData{intlAuth})
 	h.handler = func(method, reqURL string, body []byte) (int, []byte) {
 		switch {
-		case strings.HasSuffix(reqURL, "/v2/billing/meter/checkin-activity-status"):
+		case strings.HasSuffix(reqURL, "/billing/meter/checkin-activity-status"):
 			return 200, []byte(`{"code":0,"data":{"active":true,"today_checked_in":false}}`)
 		case strings.HasSuffix(reqURL, "/v2/billing/meter/daily-checkin"):
 			return 401, []byte(`{"code":401,"msg":"unauthorized"}`)
@@ -632,7 +633,7 @@ func TestCheckin401RefreshesAndSavesAuthAndEnterpriseQuota(t *testing.T) {
 			return 200, []byte(`{"code":0,"data":{"credit":100,"streak_days":1}}`)
 		case strings.HasSuffix(reqURL, "/billing/meter/get-user-resource-summary"):
 			return 200, []byte(`{"code":0,"data":{"IsPaidUser":false,"Packages":[]}}`)
-		case strings.HasSuffix(reqURL, "/billing/meter/get-enterprise-user-usage"):
+		case strings.HasSuffix(reqURL, "/v2/billing/meter/get-enterprise-user-usage"):
 			return 200, []byte(`{"code":0,"data":{"limitNum":1000,"credit":250,"cycleResetTime":"2026-12-01 00:00:00"}}`)
 		case strings.HasSuffix(reqURL, "/billing/meter/get-user-resource-paid-packages"), strings.HasSuffix(reqURL, "/billing/meter/get-user-resource-free-packages"):
 			return 200, []byte(`{"code":0,"data":{"Accounts":[],"TotalCount":0}}`)

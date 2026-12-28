@@ -1,13 +1,37 @@
 package workbuddy
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var (
+	logURLCredsRE = regexp.MustCompile(`(https?://)[^/@\s]+:[^/@\s]+@`)
+	logIPv4RE     = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	logIPv6RE     = regexp.MustCompile(`\[[0-9a-fA-F:]+\]`)
+)
+
+// sanitizeLogError masks embedded URL credentials and IP literals before
+// persisting transport or upstream failure details into request history.
+func sanitizeLogError(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = logURLCredsRE.ReplaceAllString(s, `${1}***@`)
+	s = logIPv4RE.ReplaceAllString(s, "[ip]")
+	s = logIPv6RE.ReplaceAllString(s, "[ip6]")
+	if len(s) > 400 {
+		s = s[:400]
+	}
+	return s
+}
 
 const (
 	chatErrorLimit = 64 << 10
@@ -220,6 +244,10 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 		if deadline := upstream.resetDeadline(); retryAfterUntil(deadline, now) != "" {
 			message += "; usage resets at " + deadline.UTC().Format(time.RFC3339)
 		}
+	case upstream.has("6023"):
+		code, message, status, matched = "transient_rate_limit", "WorkBuddy token quota limit exceeded", http.StatusTooManyRequests, "6023"
+	case upstream.has("14024"):
+		code, message, status, matched = "transient_rate_limit", "WorkBuddy model pool usage limit exceeded", http.StatusTooManyRequests, "14024"
 	case upstream.has("14003"):
 		// Capacity saturation is model-scoped and carries no deadline; CPA's
 		// default transient cooldown applies and other models stay selectable.
@@ -243,6 +271,9 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 	}
 	if matched != "" {
 		message += " (upstream code " + matched + ")"
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		message += " (http " + strconv.Itoa(status) + ", empty body)"
 	}
 	var modelResetAt time.Time
 	retryAfter := safeRetryAfter(chatHeader(headers, "Retry-After"))

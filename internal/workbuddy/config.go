@@ -38,6 +38,9 @@ const (
 	MinFirstEventTimeoutSeconds      = 5
 	MaxFirstEventTimeoutSeconds      = 600
 	DefaultFallbackFirstEventTimeout = 45 * time.Second
+	DefaultSessionHeartbeatMinutes   = 30
+	MinSessionHeartbeatMinutes       = 5
+	MaxSessionHeartbeatMinutes       = 1440
 	CNOutboundProfileDesktop         = "desktop"
 	CNOutboundProfileLinuxCLI        = "linux_cli"
 )
@@ -73,6 +76,8 @@ type PluginConfig struct {
 	PromptCacheKeyEnabled     bool    `json:"prompt_cache_key_enabled" yaml:"prompt_cache_key_enabled"`
 	StreamToolRecoveryEnabled bool    `json:"stream_tool_recovery_enabled" yaml:"stream_tool_recovery_enabled"`
 	GrowthTasksEnabled        bool    `json:"growth_tasks_enabled,omitempty" yaml:"growth_tasks_enabled"`
+	SessionHeartbeatEnabled   bool    `json:"session_heartbeat_enabled" yaml:"session_heartbeat_enabled"`
+	SessionHeartbeatMinutes   int     `json:"session_heartbeat_minutes" yaml:"session_heartbeat_minutes"`
 }
 
 // ConfigField describes a plugin configuration field exposed in plugin.register metadata.
@@ -102,6 +107,8 @@ func DefaultPluginConfig() PluginConfig {
 		CNBackupOriginEnabled:     true,
 		PromptCacheKeyEnabled:     true,
 		StreamToolRecoveryEnabled: true,
+		SessionHeartbeatEnabled:   true,
+		SessionHeartbeatMinutes:   DefaultSessionHeartbeatMinutes,
 	}
 }
 
@@ -148,7 +155,7 @@ func ConfigFields() []ConfigField {
 			Name:        "auto_checkin_time",
 			Type:        "string",
 			Default:     DefaultAutoCheckinTime,
-			Description: "Daily anchor (HH:MM host local time); accounts run at staggered random times within +/-3h",
+			Description: "Daily anchor (HH:MM UTC+8 Beijing time); accounts run at staggered random times within +/-3h",
 		},
 		{
 			Name:        "min_credit_threshold",
@@ -230,13 +237,13 @@ func ConfigFields() []ConfigField {
 			Type:        "string",
 			Default:     CNOutboundProfileLinuxCLI,
 			EnumValues:  []string{CNOutboundProfileLinuxCLI, CNOutboundProfileDesktop},
-			Description: "CN chat outbound identity: linux_cli (default, CLI/2.191.3, exempt from TuringShieldSDK X-Device-Token) or desktop (WorkBuddy 5.13.x)",
+			Description: "CN chat outbound identity: linux_cli (default, CLI/2.192.0) or desktop (WorkBuddy 5.13.x)",
 		},
 		{
 			Name:        "device_token",
 			Type:        "string",
 			Default:     "",
-			Description: "Optional static v3:... X-Device-Token (up to 65536 visible ASCII bytes) sent on desktop chat, login, refresh, and billing requests",
+			Description: "Optional static v3:... X-Device-Token (up to 131072 visible ASCII bytes) sent on chat, login, refresh, and billing requests",
 		},
 		{
 			Name:        "device_token_path",
@@ -273,6 +280,18 @@ func ConfigFields() []ConfigField {
 			Type:        "boolean",
 			Default:     false,
 			Description: "Opt-in personal-account Growth Center claims after check-in (enterprise accounts excluded; halts on 11140)",
+		},
+		{
+			Name:        "session_heartbeat_enabled",
+			Type:        "boolean",
+			Default:     true,
+			Description: "Enable desktop session report and periodic heartbeat (/v2/plugin/auth/sessions/report & heartbeat)",
+		},
+		{
+			Name:        "session_heartbeat_minutes",
+			Type:        "number",
+			Default:     DefaultSessionHeartbeatMinutes,
+			Description: "Fallback session heartbeat interval in minutes when server omits next_heartbeat_seconds (5-1440)",
 		},
 	}
 }
@@ -350,11 +369,16 @@ func normalizeConfig(cfg PluginConfig) (PluginConfig, error) {
 	}
 	cfg.DeviceToken = strings.TrimSpace(cfg.DeviceToken)
 	if cfg.DeviceToken != "" && !validDeviceToken(cfg.DeviceToken) {
-		return PluginConfig{}, failure("invalid_config", "device_token must be visible ASCII up to 65536 bytes", 400)
+		return PluginConfig{}, failure("invalid_config", "device_token must be visible ASCII up to 131072 bytes", 400)
 	}
 	cfg.DeviceTokenPath = strings.TrimSpace(cfg.DeviceTokenPath)
 	if cfg.DeviceTokenPath != "" && (!safeValue(cfg.DeviceTokenPath) || len(cfg.DeviceTokenPath) > 512) {
 		return PluginConfig{}, failure("invalid_config", "device_token_path must be a safe path up to 512 bytes", 400)
+	}
+	if cfg.SessionHeartbeatMinutes == 0 {
+		cfg.SessionHeartbeatMinutes = DefaultSessionHeartbeatMinutes
+	} else if cfg.SessionHeartbeatMinutes < MinSessionHeartbeatMinutes || cfg.SessionHeartbeatMinutes > MaxSessionHeartbeatMinutes {
+		return PluginConfig{}, failure("invalid_config", fmt.Sprintf("session_heartbeat_minutes must be between %d and %d", MinSessionHeartbeatMinutes, MaxSessionHeartbeatMinutes), 400)
 	}
 	return cfg, nil
 }
@@ -436,6 +460,7 @@ func (s *Service) Reconfigure(configYAML []byte) error {
 	s.cfg = normalized
 	s.cfgMu.Unlock()
 	s.wakeScheduler()
+	s.wakeHeartbeat()
 	return nil
 }
 
@@ -456,6 +481,7 @@ func (s *Service) UpdateConfig(cfg PluginConfig) error {
 	s.cfg = normalized
 	s.cfgMu.Unlock()
 	s.wakeScheduler()
+	s.wakeHeartbeat()
 	return nil
 }
 

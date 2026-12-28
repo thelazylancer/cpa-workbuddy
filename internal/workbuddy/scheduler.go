@@ -48,8 +48,14 @@ func (s *Service) EnsureScheduler(call func(string, []byte) ([]byte, error)) {
 
 	go func() {
 		defer s.jobs.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				emitHostLog(s.currentHostCall(), "", "error", "WorkBuddy scheduler loop panicked", map[string]any{"panic": fmt.Sprint(r)})
+			}
+		}()
 		s.runSchedulerLoop()
 	}()
+	s.ensureHeartbeatLoop()
 }
 
 // SchedulerSnapshot returns the current daily scheduler status.
@@ -261,7 +267,7 @@ func (s *Service) executeScheduledAccount(call func(string, []byte) ([]byte, err
 	}
 	state := handled[rec.Auth.ID]
 	today := time.Now().In(beijingLocation).Format(time.DateOnly)
-	if rec.Auth.Disabled || state.windowDay >= window.day || state.submissionDay == today || !s.sameSchedule(cfg) || s.execCtx.Err() != nil || time.Now().After(window.end) {
+	if rec.Auth.Disabled || rec.Stored.EnterpriseID != "" || state.windowDay >= window.day || state.submissionDay == today || !s.sameSchedule(cfg) || s.execCtx.Err() != nil || time.Now().After(window.end) {
 		return DailyActionResult{}, scheduledSkipped
 	}
 

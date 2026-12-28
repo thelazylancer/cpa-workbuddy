@@ -56,8 +56,8 @@ func TestPublicRegistrationAndLifecycle(t *testing.T) {
 	if string(response["ok"]) != "true" || result.SchemaVersion != 10 || result.Metadata.Name != "CPA WorkBuddy" || result.Metadata.Version != workbuddy.Version() {
 		t.Fatalf("unexpected registration: %s", response)
 	}
-	if result.Metadata.Author == "" || !strings.HasPrefix(result.Metadata.GitHubRepository, "https://github.com/") || len(result.Metadata.ConfigFields) != 27 {
-		t.Fatalf("metadata must meet CPA validPlugin with 27 ConfigFields: %+v", result.Metadata)
+	if result.Metadata.Author == "" || !strings.HasPrefix(result.Metadata.GitHubRepository, "https://github.com/") || len(result.Metadata.ConfigFields) != 29 {
+		t.Fatalf("metadata must meet CPA validPlugin with 29 ConfigFields: %+v", result.Metadata)
 	}
 	blockField := false
 	for _, field := range result.Metadata.ConfigFields {
@@ -114,7 +114,7 @@ func TestPublicRegistrationAndLifecycle(t *testing.T) {
 	if err := json.Unmarshal(response["result"], &routes); err != nil {
 		t.Fatal(err)
 	}
-	if len(routes.Routes) != 13 || routes.Routes[0].Method != "GET" || routes.Routes[0].Path != "/v0/management/plugins/cpa-workbuddy/status" {
+	if len(routes.Routes) != 14 || routes.Routes[0].Method != "GET" || routes.Routes[0].Path != "/v0/management/plugins/cpa-workbuddy/status" {
 		t.Fatalf("unexpected routes: %s", response)
 	}
 	transferRoutes := map[string]bool{}

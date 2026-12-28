@@ -14,7 +14,7 @@ func TestAutomaticDailyActionsAccountAddedAfterSnapshot(t *testing.T) {
 		schedulerTestMidnight()
 		s := workbuddy.New()
 		defer s.Close()
-		h := newFakeHostHarness(t, []workbuddy.AuthData{parsedIdentity(t, "workbuddy", ""), parsedIdentity(t, "workbuddy", "team")})
+		h := newFakeHostHarness(t, []workbuddy.AuthData{parsedIdentity(t, "workbuddy", ""), parsedIdentityUID(t, "workbuddy", "person-2", "")})
 		files := h.files
 		h.files = files[:1]
 		var probes, submissions int
@@ -64,7 +64,7 @@ func TestAutomaticDailyActionsRequeueAfterTemporaryDisable(t *testing.T) {
 		schedulerTestMidnight()
 		s := workbuddy.New()
 		defer s.Close()
-		h := newFakeHostHarness(t, []workbuddy.AuthData{parsedIdentity(t, "workbuddy", ""), parsedIdentity(t, "workbuddy", "team")})
+		h := newFakeHostHarness(t, []workbuddy.AuthData{parsedIdentity(t, "workbuddy", ""), parsedIdentityUID(t, "workbuddy", "person-2", "")})
 		var probes, submissions int
 		h.handler = func(_, url string, _ []byte) (int, []byte) {
 			if strings.HasSuffix(url, "/checkin-activity-status") && probes == 0 {

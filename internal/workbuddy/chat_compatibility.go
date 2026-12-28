@@ -21,7 +21,9 @@ var compatibilityFlagged = []struct {
 	pattern *regexp.Regexp
 	to      string
 }{
-	{regexp.MustCompile(`(?i)x-anthropic-billing-header:[^\n]*\n?`), ""},
+	// Strip leading Claude Code billing header key=value pairs without deleting
+	// user text glued onto the same line (Claude Code 2.1.345+).
+	{regexp.MustCompile(`(?i)x-anthropic-billing-header:(?:[ \t]*(?:cc_[a-z0-9_]*|cch)=[^;\s\n]*;)*[ \t]*(?:(?:cc_[a-z0-9_]*|cch)=[^;\s\n]*)?[ \t]*\n?`), ""},
 	{regexp.MustCompile(`(?i)You are Claude Code, Anthropic['’]s official CLI for Claude`), "You are Claude Code, Anthropic's CLI for Claude"},
 	{regexp.MustCompile(`(?i)Main branch \(you will usually use this for PRs\)`), "Main branch (usually the base for PRs)"},
 	{regexp.MustCompile(`(?i)You are an AI agent powered by DeepSeek Harness\.?`), "You are an AI agent, powered by DeepSeek Harness."},
@@ -678,9 +680,26 @@ func addChatGrowth(body map[string]json.RawMessage, conversationID, modelName st
 		return err
 	}
 	if raw, ok := vars["initiator"]; !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		vars["initiator"] = json.RawMessage(`"user"`)
+		if compatibilityLastIsPlainUser(messages) {
+			vars["initiator"] = json.RawMessage(`"user"`)
+		}
 	}
 	return compatibilitySet(body, "extra_vars", vars)
+}
+
+func compatibilityLastIsPlainUser(messages []map[string]json.RawMessage) bool {
+	if len(messages) == 0 {
+		return false
+	}
+	last := messages[len(messages)-1]
+	role := compatibilityString(last["role"])
+	if role != "user" {
+		return false
+	}
+	if compatibilityHasBlock(last, "tool_result") {
+		return false
+	}
+	return true
 }
 
 func compatibilityInputLength(messages []map[string]json.RawMessage) (int, error) {

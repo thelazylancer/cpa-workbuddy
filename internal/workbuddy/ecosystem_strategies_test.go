@@ -136,8 +136,8 @@ func TestCNLinuxCLIProfileAndDeviceTokenResolution(t *testing.T) {
 		t.Fatalf("u3 leaked token = %q", got)
 	}
 
-	// CN Linux CLI mode: exempt from X-Device-Token and strips X-Parent-Request-ID.
-	if err := s.Reconfigure([]byte("cn_outbound_profile: linux_cli\ndevice_token: v3:static-should-drop\n")); err != nil {
+	// CN Linux CLI 2.192.0 mode: strips X-Parent-Request-ID and forwards explicit X-Device-Token.
+	if err := s.Reconfigure([]byte("cn_outbound_profile: linux_cli\ndevice_token: v3:static-cli-token\n")); err != nil {
 		t.Fatal(err)
 	}
 	auth := makeTestCred(t, "workbuddy", "u1", "")
@@ -152,14 +152,14 @@ func TestCNLinuxCLIProfileAndDeviceTokenResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := prep.request.Headers
-	if got := h["User-Agent"][0]; got != "CLI/2.191.3 CodeBuddy/2.191.3" {
+	if got := h["User-Agent"][0]; got != "CLI/2.192.0 CodeBuddy/2.192.0" {
 		t.Fatalf("User-Agent = %q", got)
 	}
 	if h["X-Client-Platform"][0] != "linux" || h["X-Stainless-OS"][0] != "Linux" || h["X-Private-Data"][0] != "false" {
 		t.Fatalf("unexpected linux_cli headers: %+v", h)
 	}
-	if _, exists := h["X-Device-Token"]; exists {
-		t.Fatal("linux_cli must not send X-Device-Token")
+	if got := h["X-Device-Token"]; len(got) != 1 || got[0] != "v3:static-cli-token" {
+		t.Fatalf("linux_cli with explicit token should forward X-Device-Token, got %v", got)
 	}
 	if _, exists := h["X-Parent-Request-ID"]; exists {
 		t.Fatal("X-Parent-Request-ID must be stripped")
@@ -568,8 +568,8 @@ func TestWorkBuddy2APIPanelRealDeviceHardening(t *testing.T) {
 	if err := s.Reconfigure([]byte("device_token: " + bigTok + "\n")); err != nil {
 		t.Fatalf("24KB device_token should be accepted: %v", err)
 	}
-	if err := s.Reconfigure([]byte("device_token: " + strings.Repeat("x", 65537) + "\n")); err == nil {
-		t.Fatal(">65536 byte device_token must be rejected")
+	if err := s.Reconfigure([]byte("device_token: " + strings.Repeat("x", 131073) + "\n")); err == nil {
+		t.Fatal(">131072 byte device_token must be rejected")
 	}
 	if err := s.Reconfigure([]byte("device_token: \"v3:bad token\"\n")); err == nil {
 		t.Fatal("device_token with whitespace must be rejected")

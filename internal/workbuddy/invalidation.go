@@ -2,11 +2,27 @@ package workbuddy
 
 import (
 	"encoding/json"
+	"net/http"
 	"regexp"
 	"strings"
 )
 
 var invalidTokenChallenge = regexp.MustCompile(`(?i)(?:^|[ ,])error\s*=\s*"invalid_token"(?:\s*,|\s*$)`)
+
+// isAuthGatewayUnavailable detects reverse-proxy/APISIX HTML 401 responses that
+// indicate an upstream auth gateway outage rather than a revoked credential.
+func isAuthGatewayUnavailable(status int, headers map[string][]string, body []byte) bool {
+	if status != http.StatusUnauthorized {
+		return false
+	}
+	ct := strings.ToLower(chatHeader(headers, "Content-Type"))
+	low := strings.ToLower(string(body))
+	looksHTML := strings.Contains(ct, "text/html") || strings.Contains(low, "<html")
+	if !looksHTML {
+		return false
+	}
+	return strings.Contains(low, "openresty") || strings.Contains(low, "apisix") || strings.Contains(low, "authorization required")
+}
 
 func authenticationReason(status int, headers map[string][]string, body []byte) string {
 	if status < 400 || status >= 500 {
@@ -26,11 +42,15 @@ func authenticationReason(status int, headers map[string][]string, body []byte) 
 		}
 	}
 	var response struct {
-		Code  json.RawMessage `json:"code"`
-		Error json.RawMessage `json:"error"`
+		Code               json.RawMessage `json:"code"`
+		Error              json.RawMessage `json:"error"`
+		ExternalRevocation bool            `json:"externalRevocation"`
 	}
 	if json.Unmarshal(body, &response) != nil {
 		return ""
+	}
+	if response.ExternalRevocation {
+		return "revoked"
 	}
 	if status == 401 && (string(response.Code) == "12153" || string(response.Code) == `"12153"`) {
 		return "invalid_grant"

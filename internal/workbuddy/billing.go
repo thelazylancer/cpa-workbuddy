@@ -24,7 +24,7 @@ const (
 	resourceSummaryPath      = "/billing/meter/get-user-resource-summary"
 	resourcePaidPackagesPath = "/billing/meter/get-user-resource-paid-packages"
 	resourceFreePackagesPath = "/billing/meter/get-user-resource-free-packages"
-	enterpriseUsagePath      = "/billing/meter/get-enterprise-user-usage"
+	enterpriseUsagePath      = "/v2/billing/meter/get-enterprise-user-usage"
 )
 
 var (
@@ -52,6 +52,7 @@ var (
 		"TCACA_code_037_WxOD3MpI2o",
 		"TCACA_code_029_6wCGEWquYy",
 		"TCACA_code_030_BjSt89qTvr",
+		"TCACA_code_053_E7ena9i4Ov",
 	}
 	planPackageCodes = map[string]bool{
 		"TCACA_code_002_AkiJS3ZHF5": true,
@@ -74,6 +75,7 @@ var (
 		"TCACA_code_007_nzdH5h4Nl0": true,
 		"TCACA_code_029_6wCGEWquYy": true,
 		"TCACA_code_030_BjSt89qTvr": true,
+		"TCACA_code_053_E7ena9i4Ov": true,
 	}
 	extraAIPackageCodes = map[string]bool{
 		"TCACA_code_008_cfWoLwvjU4": true,
@@ -98,27 +100,37 @@ type QuotaPackageInfo struct {
 	IsSlice     bool    `json:"is_slice,omitempty"`
 }
 
+// ExpiryDayBucket aggregates remaining non-slice credits expiring on a single CST calendar day.
+type ExpiryDayBucket struct {
+	Date        string  `json:"date"`
+	ExpiresAt   string  `json:"expires_at"`
+	Remaining   float64 `json:"remaining"`
+	DailyDemand float64 `json:"daily_demand,omitempty"`
+}
+
 // QuotaSnapshot captures normalized account quota and credit balances.
 type QuotaSnapshot struct {
-	Site        string             `json:"site"`
-	Scope       string             `json:"scope"` // personal | enterprise
-	PlanCode    string             `json:"plan_code,omitempty"`
-	PlanName    string             `json:"plan_name,omitempty"`
-	IsPaid      bool               `json:"is_paid"`
-	PlanTotal   float64            `json:"plan_total"`
-	PlanUsed    float64            `json:"plan_used"`
-	PlanRemain  float64            `json:"plan_remain"`
-	ExtraTotal  float64            `json:"extra_total"`
-	ExtraUsed   float64            `json:"extra_used"`
-	ExtraRemain float64            `json:"extra_remain"`
-	Total       float64            `json:"total"`
-	Used        float64            `json:"used"`
-	Remaining   float64            `json:"remaining"`
-	ResetsAt    string             `json:"resets_at,omitempty"`
-	ExpiringAt  string             `json:"expiring_at,omitempty"`
-	ExpiringAmt float64            `json:"expiring_amount,omitempty"`
-	Packages    []QuotaPackageInfo `json:"packages,omitempty"`
-	FetchedAt   time.Time          `json:"fetched_at"`
+	Site            string             `json:"site"`
+	Scope           string             `json:"scope"` // personal | enterprise
+	PlanCode        string             `json:"plan_code,omitempty"`
+	PlanName        string             `json:"plan_name,omitempty"`
+	IsPaid          bool               `json:"is_paid"`
+	PlanTotal       float64            `json:"plan_total"`
+	PlanUsed        float64            `json:"plan_used"`
+	PlanRemain      float64            `json:"plan_remain"`
+	ExtraTotal      float64            `json:"extra_total"`
+	ExtraUsed       float64            `json:"extra_used"`
+	ExtraRemain     float64            `json:"extra_remain"`
+	Total           float64            `json:"total"`
+	Used            float64            `json:"used"`
+	Remaining       float64            `json:"remaining"`
+	ResetsAt        string             `json:"resets_at,omitempty"`
+	ExpiringAt      string             `json:"expiring_at,omitempty"`
+	ExpiringAmt     float64            `json:"expiring_amount,omitempty"`
+	Expiring7dTotal float64            `json:"expiring_7d_total,omitempty"`
+	ExpiryBuckets   []ExpiryDayBucket  `json:"expiry_buckets,omitempty"`
+	Packages        []QuotaPackageInfo `json:"packages,omitempty"`
+	FetchedAt       time.Time          `json:"fetched_at"`
 }
 
 // DailyActionResult captures the result of a daily check-in probe or claim.
@@ -301,6 +313,54 @@ func (s *Service) deductCachedCredits(key string, amount float64) {
 	q := *cur.Quota
 	q.Used += amount
 	q.Remaining = max(0, q.Remaining-amount)
+	now := time.Now().UTC()
+	if len(q.Packages) > 0 {
+		pkgs := make([]QuotaPackageInfo, len(q.Packages))
+		copy(pkgs, q.Packages)
+		rem := amount
+		for i := range pkgs {
+			if rem <= 0 {
+				break
+			}
+			if pkgs[i].Remaining <= 0 {
+				continue
+			}
+			if pkgs[i].ExpiresAt != "" {
+				if t, ok := parseBeijingTime(pkgs[i].ExpiresAt); ok && !t.After(now) {
+					continue
+				}
+			}
+			take := min(pkgs[i].Remaining, rem)
+			pkgs[i].Remaining = max(0, pkgs[i].Remaining-take)
+			pkgs[i].Used += take
+			rem -= take
+		}
+		q.Packages = pkgs
+	}
+	if len(q.ExpiryBuckets) > 0 {
+		buckets := make([]ExpiryDayBucket, 0, len(q.ExpiryBuckets))
+		rem := amount
+		for _, b := range q.ExpiryBuckets {
+			if b.Remaining <= 0 {
+				continue
+			}
+			if b.ExpiresAt != "" {
+				if t, ok := parseBeijingTime(b.ExpiresAt); ok && !t.After(now) {
+					continue
+				}
+			}
+			if rem > 0 {
+				take := min(b.Remaining, rem)
+				b.Remaining = max(0, b.Remaining-take)
+				rem -= take
+			}
+			if b.Remaining > 0 {
+				buckets = append(buckets, b)
+			}
+		}
+		q.ExpiryBuckets = recomputeExpiryBucketDemand(buckets, now)
+		q.ExpiringAt, q.ExpiringAmt, q.Expiring7dTotal = summarizeExpiryBuckets(q.ExpiryBuckets, now)
+	}
 	cur.Quota = &q
 	s.billingCache[key] = cur
 }
@@ -357,7 +417,7 @@ func (s *Service) cachedBilling(key string) AccountBillingSnapshot {
 	cur := s.billingCache[key]
 	var out AccountBillingSnapshot
 	if cur.Quota != nil {
-		q := *cur.Quota
+		q := pruneExpiredQuotaSnapshot(*cur.Quota, time.Now().UTC())
 		out.Quota = &q
 	}
 	if cur.DailyStatus != nil {
@@ -422,6 +482,8 @@ func (s *Service) fetchQuotaWithRefresh(ctx context.Context, callbackID string, 
 type summaryPackageDTO struct {
 	PackageCode         string    `json:"PackageCode"`
 	PackageName         string    `json:"PackageName"`
+	CapacityUnit        string    `json:"CapacityUnit"`
+	OriginUnit          string    `json:"OriginUnit"`
 	CycleTotalCapacity  flexFloat `json:"CycleTotalCapacity"`
 	CycleUsedCapacity   flexFloat `json:"CycleUsedCapacity"`
 	CycleRemainCapacity flexFloat `json:"CycleRemainCapacity"`
@@ -450,6 +512,8 @@ type slicePeriodDetailDTO struct {
 type resourcePackageDTO struct {
 	PackageCode              string                 `json:"PackageCode"`
 	PackageName              string                 `json:"PackageName"`
+	CapacityUnit             string                 `json:"CapacityUnit"`
+	OriginUnit               string                 `json:"OriginUnit"`
 	CapacityType             json.RawMessage        `json:"CapacityType"`
 	DeductionEndTime         json.RawMessage        `json:"DeductionEndTime"`
 	ExpiredTime              string                 `json:"ExpiredTime"`
@@ -461,6 +525,16 @@ type resourcePackageDTO struct {
 	SlicePeriodUsageDetails  []slicePeriodDetailDTO `json:"SlicePeriodUsageDetails"`
 }
 
+func isResourcePointUnit(capacityUnit, originUnit string) bool {
+	for _, u := range []string{capacityUnit, originUnit} {
+		low := strings.ToLower(strings.TrimSpace(u))
+		if low == "point" || low == "points" {
+			return true
+		}
+	}
+	return false
+}
+
 type enterpriseUsageDTO struct {
 	LimitNum       flexFloat `json:"limitNum"`
 	Credit         flexFloat `json:"credit"`
@@ -469,21 +543,16 @@ type enterpriseUsageDTO struct {
 }
 
 func fetchQuotaForRecord(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord, now time.Time) (QuotaSnapshot, error) {
-	scope := "personal"
 	if rec.Stored.EnterpriseID != "" {
-		scope = "enterprise"
-	}
-	var summary resourceSummaryDTO
-	if _, err := callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodPost, resourceSummaryPath, []byte("{}"), &summary); err != nil {
-		return QuotaSnapshot{}, err
-	}
-
-	if scope == "enterprise" && len(summary.Packages) == 0 && len(summary.CreditGroups) == 0 {
 		var ent enterpriseUsageDTO
 		if _, err := callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodPost, enterpriseUsagePath, []byte("{}"), &ent); err != nil {
 			return QuotaSnapshot{}, err
 		}
 		return buildEnterpriseQuotaSnapshot(rec, ent, now), nil
+	}
+	var summary resourceSummaryDTO
+	if _, err := callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodPost, resourceSummaryPath, []byte("{}"), &summary); err != nil {
+		return QuotaSnapshot{}, err
 	}
 
 	packages, pkgErr := fetchDetailPackages(ctx, rec, callbackID, call, now)
@@ -550,9 +619,17 @@ func fetchDetailPackages(ctx context.Context, rec hostAuthRecord, callbackID str
 }
 
 func buildEnterpriseQuotaSnapshot(rec hostAuthRecord, ent enterpriseUsageDTO, now time.Time) QuotaSnapshot {
-	total := float64(ent.LimitNum)
-	used := float64(ent.Credit)
-	remain := math.Max(0, total-used)
+	used := math.Max(0, float64(ent.Credit))
+	unlimited := float64(ent.LimitNum) < 0
+	total := 0.0
+	remain := 0.0
+	planName := "Enterprise"
+	if unlimited {
+		planName = "Enterprise (Unlimited)"
+	} else {
+		total = float64(ent.LimitNum)
+		remain = math.Max(0, total-used)
+	}
 	var resetsAt string
 	if t, ok := parseBeijingTime(ent.CycleResetTime); ok {
 		resetsAt = t.UTC().Format(time.RFC3339)
@@ -560,7 +637,7 @@ func buildEnterpriseQuotaSnapshot(rec hostAuthRecord, ent enterpriseUsageDTO, no
 	snap := QuotaSnapshot{
 		Site:       rec.Site.id,
 		Scope:      "enterprise",
-		PlanName:   "Enterprise",
+		PlanName:   planName,
 		IsPaid:     true,
 		PlanTotal:  total,
 		PlanUsed:   used,
@@ -626,6 +703,9 @@ func buildPersonalQuotaSnapshot(rec hostAuthRecord, sum resourceSummaryDTO, pack
 	summedCodes := make(map[string]bool, len(sum.Packages))
 	var prepaidRemain float64
 	for _, p := range sum.Packages {
+		if isResourcePointUnit(p.CapacityUnit, p.OriginUnit) {
+			continue
+		}
 		if p.CycleTotalCapacity > 0 {
 			isPlan := isPlanCode(p.PackageCode)
 			if isPlan && (!hasGroups || !hasPlanGroup) {
@@ -654,6 +734,9 @@ func buildPersonalQuotaSnapshot(rec hostAuthRecord, sum resourceSummaryDTO, pack
 	var resetsAt string
 
 	for _, p := range packages {
+		if isResourcePointUnit(p.CapacityUnit, p.OriginUnit) {
+			continue
+		}
 		isSlice := strings.Trim(string(bytes.TrimSpace(p.CapacityType)), `"`) == "4"
 		endTime := packageEndTime(p)
 		if !endTime.IsZero() && !endTime.After(now) {
@@ -748,6 +831,37 @@ func buildPersonalQuotaSnapshot(rec hostAuthRecord, sum resourceSummaryDTO, pack
 	var expiringAt string
 	if !soonestExpiry.IsZero() {
 		expiringAt = soonestExpiry.UTC().Format(time.RFC3339)
+	}
+	expiryBuckets := buildExpiryBucketsFromPackages(packageInfos, now)
+	if len(expiryBuckets) > 0 {
+		bExpAt, bExpAmt, b7d := summarizeExpiryBuckets(expiryBuckets, now)
+		if bExpAt != "" {
+			expiringAt = bExpAt
+			expiringAmt = bExpAmt
+		}
+		return QuotaSnapshot{
+			Site:            rec.Site.id,
+			Scope:           "personal",
+			PlanCode:        sum.SubscriptionPackageCode,
+			PlanName:        planName,
+			IsPaid:          sum.IsPaidUser,
+			PlanTotal:       planTotal,
+			PlanUsed:        planUsed,
+			PlanRemain:      planRemain,
+			ExtraTotal:      extraTotal,
+			ExtraUsed:       extraUsed,
+			ExtraRemain:     extraRemain,
+			Total:           total,
+			Used:            used,
+			Remaining:       remain,
+			ResetsAt:        resetsAt,
+			ExpiringAt:      expiringAt,
+			ExpiringAmt:     expiringAmt,
+			Expiring7dTotal: b7d,
+			ExpiryBuckets:   expiryBuckets,
+			Packages:        packageInfos,
+			FetchedAt:       now.UTC(),
+		}
 	}
 
 	return QuotaSnapshot{
@@ -873,18 +987,34 @@ func (s *Service) runAccountCheckinRecordWithGrowth(ctx context.Context, callbac
 }
 
 type checkinStatusDTO struct {
-	Active           bool      `json:"active"`
-	TodayCheckedIn   bool      `json:"today_checked_in"`
-	TodayCheckedInCC bool      `json:"todayCheckedIn"`
+	Active           *bool     `json:"active"`
+	TodayCheckedIn   *bool     `json:"today_checked_in"`
+	TodayCheckedInCC *bool     `json:"todayCheckedIn"`
 	TodayCredit      flexFloat `json:"today_credit"`
 	DailyCredit      flexFloat `json:"daily_credit"`
 	StreakDays       int       `json:"streak_days"`
 }
 
 type checkinResultDTO struct {
-	Credit     flexFloat `json:"credit"`
-	StreakDays int       `json:"streak_days"`
-	Message    string    `json:"message"`
+	Credit        flexFloat `json:"credit"`
+	StreakDays    int       `json:"streak_days"`
+	Message       string    `json:"message"`
+	CreditDelayed bool      `json:"credit_delayed"`
+}
+
+func isAlreadyCheckedInMessage(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return true
+	}
+	return strings.Contains(low, "已签") || strings.Contains(low, "已领") || strings.Contains(low, "already")
+}
+
+func checkinStatusPathForSite(siteID string) string {
+	if siteID == "workbuddy-ai" {
+		return intlCheckinStatusAltPath
+	}
+	return checkinStatusPath
 }
 
 func (s *Service) probeCheckin(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord) (DailyActionResult, hostAuthRecord, error) {
@@ -897,33 +1027,40 @@ func (s *Service) probeCheckin(ctx context.Context, callbackID string, call func
 		Kind:        "checkin",
 		PerformedAt: now,
 	}
-	var st checkinStatusDTO
-	_, err := s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, checkinStatusPath, []byte("{}"), &st)
-	if err != nil && rec.Site.id == "workbuddy-ai" {
-		if apiErr, ok := err.(*apiCallError); ok && apiErr.status == http.StatusNotFound {
-			_, err = s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, intlCheckinStatusAltPath, []byte("{}"), &st)
-		}
+	if rec.Stored.EnterpriseID != "" {
+		res.Outcome = "ineligible"
+		res.Message = "企业账号不参与个人每日签到"
+		return res, rec, nil
 	}
+	statusPath := checkinStatusPathForSite(rec.Site.id)
+	var st checkinStatusDTO
+	_, err := s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, statusPath, []byte("{}"), &st)
 	if err != nil && isAPIUnauthorized(err) && (s.gateway401 == nil || s.gateway401.claim(rec.Auth.ID, time.Now())) {
 		if refreshed, rErr := s.refreshAndSaveRecord(ctx, callbackID, call, rec); rErr == nil {
 			rec = refreshed
-			_, err = s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, checkinStatusPath, []byte("{}"), &st)
+			_, err = s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, statusPath, []byte("{}"), &st)
 		}
 	}
 	if err != nil {
-		if apiErr, ok := err.(*apiCallError); ok && (apiErr.code == 1001 || apiErr.code == 10001 || apiErr.code == 14001) {
+		if apiErr, ok := err.(*apiCallError); ok && (apiErr.code == 1001 || apiErr.code == 14001 || (apiErr.code == 10001 && isAlreadyCheckedInMessage(apiErr.message))) {
 			res.Outcome = "done"
 			res.Message = "今日已签到"
 			return res, rec, nil
 		}
 		return res, rec, err
 	}
-	if !st.Active {
+	if st.Active == nil {
+		return res, rec, &apiCallError{status: http.StatusBadGateway, unreadable: true, message: "checkin-activity-status missing active field"}
+	}
+	if !*st.Active {
 		res.Outcome = "inactive"
 		res.Message = "当前签到活动未开启"
 		return res, rec, nil
 	}
-	checked := st.TodayCheckedIn || st.TodayCheckedInCC
+	if st.TodayCheckedIn == nil && st.TodayCheckedInCC == nil {
+		return res, rec, &apiCallError{status: http.StatusBadGateway, unreadable: true, message: "checkin-activity-status missing today_checked_in field"}
+	}
+	checked := (st.TodayCheckedIn != nil && *st.TodayCheckedIn) || (st.TodayCheckedInCC != nil && *st.TodayCheckedInCC)
 	credit := float64(st.TodayCredit)
 	if credit <= 0 {
 		credit = float64(st.DailyCredit)
@@ -941,6 +1078,18 @@ func (s *Service) probeCheckin(ctx context.Context, callbackID string, call func
 }
 
 func (s *Service) executeCheckin(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord) (DailyActionResult, hostAuthRecord) {
+	if rec.Stored.EnterpriseID != "" {
+		return DailyActionResult{
+			AuthIndex:   rec.AuthIndex,
+			AuthID:      rec.Auth.ID,
+			Label:       rec.Auth.Label,
+			Site:        rec.Site.id,
+			Kind:        "checkin",
+			Outcome:     "ineligible",
+			Message:     "企业账号不参与个人每日签到",
+			PerformedAt: time.Now().UTC(),
+		}, rec
+	}
 	res, rec, err := s.probeCheckin(ctx, callbackID, call, rec)
 	if err != nil {
 		res.Outcome = "failed"
@@ -948,20 +1097,26 @@ func (s *Service) executeCheckin(ctx context.Context, callbackID string, call fu
 		res.PerformedAt = time.Now().UTC()
 		return res, rec
 	}
-	if res.Outcome == "done" || res.Outcome == "inactive" {
+	if res.Outcome == "done" || res.Outcome == "inactive" || res.Outcome == "ineligible" {
 		return res, rec
 	}
 
 	const maxAttempts = 3
 	for attempt := range maxAttempts {
 		var got checkinResultDTO
-		_, err := s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, dailyCheckinPath, []byte("{}"), &got)
+		rawPayload, err := s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, dailyCheckinPath, []byte("{}"), &got)
 		if err != nil && rec.Site.id == "workbuddy-ai" {
 			if apiErr, ok := err.(*apiCallError); ok && apiErr.status == http.StatusNotFound {
-				_, err = s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, intlDailyCheckinAltPath, []byte("{}"), &got)
+				rawPayload, err = s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, intlDailyCheckinAltPath, []byte("{}"), &got)
 			}
 		}
 		if err == nil {
+			if bytes.Equal(bytes.TrimSpace(rawPayload), []byte("null")) {
+				res.Outcome = "done"
+				res.Message = "今日已签到"
+				res.PerformedAt = time.Now().UTC()
+				return res, rec
+			}
 			res.Outcome = "claimed"
 			res.Credit = float64(got.Credit)
 			res.StreakDays = got.StreakDays
@@ -969,6 +1124,8 @@ func (s *Service) executeCheckin(ctx context.Context, callbackID string, call fu
 				res.Message = got.Message
 			} else if res.Credit > 0 {
 				res.Message = fmt.Sprintf("签到成功，获得 %.0f 积分", res.Credit)
+			} else if got.CreditDelayed {
+				res.Message = "签到成功，积分稍后到账"
 			} else {
 				res.Message = "签到成功"
 			}
@@ -1011,10 +1168,40 @@ func (s *Service) executeCheckin(ctx context.Context, callbackID string, call fu
 			}
 		}
 
-		switch apiErr.code {
-		case 1001, 10001, 14001:
+		if (apiErr.status == http.StatusBadRequest || apiErr.status == http.StatusConflict) &&
+			strings.TrimSpace(apiErr.message) != "" && isAlreadyCheckedInMessage(apiErr.message) {
 			res.Outcome = "done"
 			res.Message = "今日已签到"
+			res.PerformedAt = time.Now().UTC()
+			return res, rec
+		}
+
+		switch apiErr.code {
+		case 1001, 14001:
+			res.Outcome = "done"
+			res.Message = "今日已签到"
+			res.PerformedAt = time.Now().UTC()
+			return res, rec
+		case 10001:
+			// Upstream uses 10001 for both "already checked in" and transient
+			// "please retry later"; only treat it as done on matching text.
+			if isAlreadyCheckedInMessage(apiErr.message) {
+				res.Outcome = "done"
+				res.Message = "今日已签到"
+				res.PerformedAt = time.Now().UTC()
+				return res, rec
+			}
+			if attempt+1 < maxAttempts {
+				if sleepCtx(ctx, checkinRetryDelay(attempt)) != nil {
+					res.Outcome = "failed"
+					res.Message = "签到请求已取消"
+					res.PerformedAt = time.Now().UTC()
+					return res, rec
+				}
+				continue
+			}
+			res.Outcome = "failed"
+			res.Message = nonEmptyOr(apiErr.message, "签到瞬时失败，请稍后重试")
 			res.PerformedAt = time.Now().UTC()
 			return res, rec
 		case 1002:
@@ -1157,7 +1344,7 @@ func applySiteAPIHeaders(headers map[string][]string, siteID, path string) {
 		return
 	}
 	switch path {
-	case checkinStatusPath, dailyCheckinPath:
+	case checkinStatusPath, dailyCheckinPath, intlCheckinStatusAltPath, intlDailyCheckinAltPath:
 		headers["User-Agent"] = []string{workbuddyAICheckinUserAgent()}
 	case resourceSummaryPath, resourcePaidPackagesPath, resourceFreePackagesPath:
 		headers["Accept-Language"] = []string{"en"}
@@ -1246,6 +1433,13 @@ func callWorkBuddyAPIWithHeaders(ctx context.Context, rec hostAuthRecord, callba
 
 	status := envelope.Result.StatusCode
 	rawBody := bytes.TrimSpace(envelope.Result.Body)
+	if isAuthGatewayUnavailable(status, envelope.Result.Headers, rawBody) {
+		return nil, &apiCallError{
+			status:     status,
+			unreadable: true,
+			message:    fmt.Sprintf("auth gateway unavailable (%d)", status),
+		}
+	}
 	authReason := authenticationReason(status, envelope.Result.Headers, rawBody)
 	if status == http.StatusUnauthorized || authReason != "" {
 		return nil, &apiCallError{
@@ -1280,9 +1474,12 @@ func callWorkBuddyAPIWithHeaders(ctx context.Context, rec hostAuthRecord, callba
 	}
 	if len(rawBody) == 0 {
 		if status < 200 || status >= 300 {
-			return nil, &apiCallError{status: status, message: fmt.Sprintf("WorkBuddy upstream HTTP %d", status)}
+			return nil, &apiCallError{status: status, message: fmt.Sprintf("WorkBuddy upstream HTTP %d (empty body)", status)}
 		}
 		return nil, nil
+	}
+	if status >= 200 && status < 300 && bytes.Equal(rawBody, []byte("null")) {
+		return rawBody, nil
 	}
 
 	var wrapped struct {
@@ -1407,4 +1604,127 @@ func checkinRetryDelay(attempt int) time.Duration {
 		}
 	}
 	return delay
+}
+
+func buildExpiryBucketsFromPackages(packages []QuotaPackageInfo, now time.Time) []ExpiryDayBucket {
+	type agg struct {
+		date      string
+		earliest  time.Time
+		remaining float64
+	}
+	byDate := make(map[string]*agg)
+	for _, p := range packages {
+		if p.IsSlice || p.Remaining <= 0 || p.ExpiresAt == "" || p.Code == dailyPackageCode {
+			continue
+		}
+		exp, ok := parseBeijingTime(p.ExpiresAt)
+		if !ok || !exp.After(now) {
+			continue
+		}
+		dateStr := exp.In(beijingLocation).Format(time.DateOnly)
+		a := byDate[dateStr]
+		if a == nil {
+			a = &agg{date: dateStr, earliest: exp}
+			byDate[dateStr] = a
+		} else if exp.Before(a.earliest) {
+			a.earliest = exp
+		}
+		a.remaining += p.Remaining
+	}
+	if len(byDate) == 0 {
+		return nil
+	}
+	buckets := make([]ExpiryDayBucket, 0, len(byDate))
+	for _, a := range byDate {
+		buckets = append(buckets, ExpiryDayBucket{
+			Date:      a.date,
+			ExpiresAt: a.earliest.UTC().Format(time.RFC3339),
+			Remaining: a.remaining,
+		})
+	}
+	// Sort chronologically by date.
+	for i := 0; i < len(buckets); i++ {
+		for j := i + 1; j < len(buckets); j++ {
+			if buckets[j].Date < buckets[i].Date {
+				buckets[i], buckets[j] = buckets[j], buckets[i]
+			}
+		}
+	}
+	return recomputeExpiryBucketDemand(buckets, now)
+}
+
+func recomputeExpiryBucketDemand(buckets []ExpiryDayBucket, now time.Time) []ExpiryDayBucket {
+	if len(buckets) == 0 {
+		return nil
+	}
+	todayCST := now.In(beijingLocation)
+	todayStart := time.Date(todayCST.Year(), todayCST.Month(), todayCST.Day(), 0, 0, 0, 0, beijingLocation)
+	for i := range buckets {
+		expDay, err := time.ParseInLocation(time.DateOnly, buckets[i].Date, beijingLocation)
+		if err != nil {
+			continue
+		}
+		daysLeft := max(1, int(expDay.Sub(todayStart)/(24*time.Hour))+1)
+		buckets[i].DailyDemand = math.Ceil(buckets[i].Remaining / float64(daysLeft))
+	}
+	return buckets
+}
+
+func summarizeExpiryBuckets(buckets []ExpiryDayBucket, now time.Time) (soonestAt string, soonestAmt, sevenDayTotal float64) {
+	if len(buckets) == 0 {
+		return "", 0, 0
+	}
+	todayCST := now.In(beijingLocation)
+	cutoff := time.Date(todayCST.Year(), todayCST.Month(), todayCST.Day(), 0, 0, 0, 0, beijingLocation).AddDate(0, 0, 7)
+	var earliest time.Time
+	for _, b := range buckets {
+		if b.Remaining <= 0 {
+			continue
+		}
+		exp, ok := parseBeijingTime(b.ExpiresAt)
+		if !ok || !exp.After(now) {
+			continue
+		}
+		if earliest.IsZero() || exp.Before(earliest) {
+			earliest = exp
+			soonestAt = exp.UTC().Format(time.RFC3339)
+			soonestAmt = b.Remaining
+		}
+		if !exp.After(cutoff) {
+			sevenDayTotal += b.Remaining
+		}
+	}
+	return soonestAt, soonestAmt, sevenDayTotal
+}
+
+func pruneExpiredQuotaSnapshot(q QuotaSnapshot, now time.Time) QuotaSnapshot {
+	if len(q.Packages) > 0 {
+		kept := make([]QuotaPackageInfo, 0, len(q.Packages))
+		for _, p := range q.Packages {
+			if p.ExpiresAt != "" {
+				if t, ok := parseBeijingTime(p.ExpiresAt); ok && !t.After(now) {
+					continue
+				}
+			}
+			kept = append(kept, p)
+		}
+		q.Packages = kept
+	}
+	if len(q.ExpiryBuckets) > 0 {
+		kept := make([]ExpiryDayBucket, 0, len(q.ExpiryBuckets))
+		for _, b := range q.ExpiryBuckets {
+			if b.Remaining <= 0 {
+				continue
+			}
+			if b.ExpiresAt != "" {
+				if t, ok := parseBeijingTime(b.ExpiresAt); ok && !t.After(now) {
+					continue
+				}
+			}
+			kept = append(kept, b)
+		}
+		q.ExpiryBuckets = recomputeExpiryBucketDemand(kept, now)
+		q.ExpiringAt, q.ExpiringAmt, q.Expiring7dTotal = summarizeExpiryBuckets(q.ExpiryBuckets, now)
+	}
+	return q
 }

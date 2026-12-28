@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -163,6 +162,10 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 	}
 	if err := guardEmptyTextParts(messages); err != nil {
 		return preparedChat{}, err
+	}
+	messages = cleanEmptyChatTurns(messages)
+	if len(messages) == 0 {
+		return preparedChat{}, failure("invalid_request", "chat messages must contain at least one non-empty message", 400)
 	}
 	toolNames, err := fitChatTools(body, messages)
 	if err != nil {
@@ -364,7 +367,7 @@ func readChatMessages(raw json.RawMessage, allowImages bool) ([]chatMessage, err
 					text = append(text, value)
 				}
 			}
-		} else if role == "assistant" && (hasChatToolCalls(fields) || nonemptyChatValue(fields["reasoning"]) || nonemptyChatValue(fields["reasoning_content"]) || nonemptyChatValue(fields["reasoning_details"])) && (len(content) == 0 || bytes.Equal(content, []byte("null"))) {
+		} else if role == "assistant" && (hasChatToolCalls(fields) || hasNonEmptyReasoningString(fields) || nonemptyChatValue(fields["reasoning_content"]) || nonemptyChatValue(fields["reasoning_details"])) && (len(content) == 0 || bytes.Equal(content, []byte("null"))) {
 			// Assistant tool calls and thinking history can have no visible text.
 		} else {
 			return nil, failure("invalid_request", "chat message content must be a string or content array", 400)
@@ -373,10 +376,44 @@ func readChatMessages(raw json.RawMessage, allowImages bool) ([]chatMessage, err
 			if err := normalizeChatReasoningHistory(fields); err != nil {
 				return nil, err
 			}
+		} else if err := validateNonStringReasoning(fields); err != nil {
+			return nil, err
 		}
 		messages = append(messages, chatMessage{fields: fields, role: role, text: text, images: images})
 	}
 	return messages, nil
+}
+
+func hasNonEmptyReasoningString(fields map[string]json.RawMessage) bool {
+	for _, key := range []string{"reasoning", "reasoning_content"} {
+		raw := bytes.TrimSpace(fields[key])
+		if len(raw) >= 2 && raw[0] == '"' {
+			var s string
+			if json.Unmarshal(raw, &s) == nil && s != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateNonStringReasoning(fields map[string]json.RawMessage) error {
+	raw, exists := fields["reasoning"]
+	if !exists {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] != '"' {
+		return failure("invalid_request", "chat message reasoning must be a string or null", 400)
+	}
+	var text string
+	if err := json.Unmarshal(trimmed, &text); err != nil {
+		return failure("invalid_request", "invalid historical reasoning text", 400)
+	}
+	return nil
 }
 
 func hasChatToolCalls(fields map[string]json.RawMessage) bool {
@@ -385,17 +422,21 @@ func hasChatToolCalls(fields map[string]json.RawMessage) bool {
 }
 
 func normalizeChatReasoningHistory(fields map[string]json.RawMessage) error {
+	if err := validateNonStringReasoning(fields); err != nil {
+		return err
+	}
 	content, hasContent := fields["reasoning_content"]
 	details, hasDetails := fields["reasoning_details"]
 	if !hasContent && !hasDetails {
 		return nil
 	}
 	readText := func(raw json.RawMessage) (string, error) {
-		if len(raw) == 0 || raw[0] != '"' {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '"' {
 			return "", nil
 		}
 		var text string
-		if err := json.Unmarshal(raw, &text); err != nil {
+		if err := json.Unmarshal(trimmed, &text); err != nil {
 			return "", failure("invalid_request", "invalid historical reasoning text", 400)
 		}
 		return text, nil
@@ -461,38 +502,8 @@ func setChatHeaders(headers map[string][]string) {
 	headers["X-Stainless-Package-Version"] = []string{stainlessPackageVersion}
 	headers["X-Stainless-Runtime"] = []string{"node"}
 	headers["X-Stainless-Runtime-Version"] = []string{"v22.21.1"}
-	var osName string
-	switch runtime.GOOS {
-	case "darwin":
-		osName = "MacOS"
-	case "windows":
-		osName = "Windows"
-	case "linux":
-		osName = "Linux"
-	case "freebsd":
-		osName = "FreeBSD"
-	case "openbsd":
-		osName = "OpenBSD"
-	case "android":
-		osName = "Android"
-	default:
-		osName = "Other:" + runtime.GOOS
-	}
-	var arch string
-	switch runtime.GOARCH {
-	case "amd64":
-		arch = "x64"
-	case "arm64":
-		arch = "arm64"
-	case "arm":
-		arch = "arm"
-	case "386":
-		arch = "x32"
-	default:
-		arch = "other:" + runtime.GOARCH
-	}
-	headers["X-Stainless-OS"] = []string{osName}
-	headers["X-Stainless-Arch"] = []string{arch}
+	headers["X-Stainless-OS"] = []string{"MacOS"}
+	headers["X-Stainless-Arch"] = []string{"arm64"}
 }
 
 func chatHeader(headers map[string][]string, name string) string {

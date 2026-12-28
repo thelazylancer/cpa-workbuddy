@@ -3796,7 +3796,7 @@
                   <span class="field-hint">可选：桌面端请求附加的 v3:... 设备令牌（留空不发送）</span>
                 </div>
                 <div class="field-control">
-                  <input type="text" id="cfgDeviceToken" class="cp-input" maxlength="65536" placeholder="v3:..." oninput="onConfigFormInput()">
+                  <input type="text" id="cfgDeviceToken" class="cp-input" maxlength="131072" placeholder="v3:..." oninput="onConfigFormInput()">
                 </div>
               </div>
 
@@ -3833,6 +3833,29 @@
                     <input type="checkbox" id="cfgCNBackupOriginEnabled" onchange="onConfigFormInput()">
                     <span class="toggle-slider"></span>
                   </label>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgSessionHeartbeatEnabled">桌面端会话上报与心跳</label>
+                  <span class="field-hint">登录后上报设备会话并周期发送 sessions/heartbeat（不触发 token 刷新）</span>
+                </div>
+                <div class="field-control">
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="cfgSessionHeartbeatEnabled" onchange="onConfigFormInput()">
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgSessionHeartbeatMinutes">会话心跳兜底间隔（分钟）</label>
+                  <span class="field-hint">服务端未下发 next_heartbeat_seconds 时使用（5-1440，默认 30）</span>
+                </div>
+                <div class="field-control">
+                  <input type="number" id="cfgSessionHeartbeatMinutes" class="cp-input config-time-input" min="5" max="1440" value="30" oninput="onConfigFormInput()">
                 </div>
               </div>
 
@@ -5852,7 +5875,9 @@
         cn_backup_origin_enabled: el("cfgCNBackupOriginEnabled").checked,
         prompt_cache_key_enabled: el("cfgPromptCacheKeyEnabled").checked,
         stream_tool_recovery_enabled: el("cfgStreamToolRecoveryEnabled").checked,
-        growth_tasks_enabled: el("cfgGrowthTasksEnabled").checked
+        growth_tasks_enabled: el("cfgGrowthTasksEnabled").checked,
+        session_heartbeat_enabled: el("cfgSessionHeartbeatEnabled").checked,
+        session_heartbeat_minutes: Number(el("cfgSessionHeartbeatMinutes").value.trim() || "30")
       };
     }
 
@@ -5966,7 +5991,9 @@
         cn_backup_origin_enabled: cfg.cn_backup_origin_enabled !== false,
         prompt_cache_key_enabled: cfg.prompt_cache_key_enabled !== false,
         stream_tool_recovery_enabled: cfg.stream_tool_recovery_enabled !== false,
-        growth_tasks_enabled: cfg.growth_tasks_enabled === true
+        growth_tasks_enabled: cfg.growth_tasks_enabled === true,
+        session_heartbeat_enabled: cfg.session_heartbeat_enabled !== false,
+        session_heartbeat_minutes: Number.isFinite(Number(cfg.session_heartbeat_minutes)) && Number(cfg.session_heartbeat_minutes) >= 5 ? Number(cfg.session_heartbeat_minutes) : 30
       };
       el("cfgCnPrefix").checked = savedConfigSnapshot.cn_model_prefix;
       el("cfgIntlPrefix").checked = savedConfigSnapshot.intl_model_prefix;
@@ -5995,6 +6022,8 @@
       el("cfgPromptCacheKeyEnabled").checked = savedConfigSnapshot.prompt_cache_key_enabled;
       el("cfgStreamToolRecoveryEnabled").checked = savedConfigSnapshot.stream_tool_recovery_enabled;
       el("cfgGrowthTasksEnabled").checked = savedConfigSnapshot.growth_tasks_enabled;
+      el("cfgSessionHeartbeatEnabled").checked = savedConfigSnapshot.session_heartbeat_enabled;
+      el("cfgSessionHeartbeatMinutes").value = savedConfigSnapshot.session_heartbeat_minutes;
       renderFallbackPickerUI();
       ensureFallbackCatalog();
       el("prefixWarningBanner").hidden = savedConfigSnapshot.cn_model_prefix || savedConfigSnapshot.intl_model_prefix;

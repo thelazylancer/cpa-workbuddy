@@ -19,7 +19,7 @@ const (
 	appVersion              = "5.13.2"
 	globalAppVersion        = "5.13.4"
 	cliVersion              = "2.185.0"
-	linuxCLIVersion         = "2.191.3"
+	linuxCLIVersion         = "2.192.0"
 	stainlessPackageVersion = "7.39.0"
 	loginWindow             = 5 * time.Minute
 	maxSessions             = 128
@@ -104,6 +104,7 @@ type session struct {
 	site          site
 	upstreamState string
 	token         *tokenData
+	deviceID      string
 }
 
 // Service owns login sessions and admitted authentication, model, and execution
@@ -151,6 +152,11 @@ type Service struct {
 	restrictionWave      *restrictionWaveState
 	originBreaker        *originBreakerState
 	gateway401           *gateway401Gate
+	presenceMu           sync.RWMutex
+	sessionPresence      map[string]*SessionPresenceState
+	statusProbeAt        map[string]time.Time
+	hbStarted            bool
+	hbWake               chan struct{}
 }
 
 func New() *Service {
@@ -162,10 +168,13 @@ func New() *Service {
 		cfg:             DefaultPluginConfig(),
 		configPath:      DefaultConfigPath(),
 		schedWake:       make(chan struct{}, 1),
+		hbWake:          make(chan struct{}, 1),
 		usage:           newUsageTracker(),
 		restrictionWave: newRestrictionWaveState(),
 		originBreaker:   newOriginBreakerState(),
 		gateway401:      newGateway401Gate(),
+		sessionPresence: make(map[string]*SessionPresenceState),
+		statusProbeAt:   make(map[string]time.Time),
 	}
 	if s.configPath != "" {
 		if loaded, ok, err := loadConfigFromFile(s.configPath); err == nil && ok {
@@ -388,11 +397,17 @@ func (s *Service) start(ctx context.Context, req loginRequest, call func(string,
 		State   string `json:"state"`
 		AuthURL string `json:"authUrl"`
 	}
+	deviceID := randomDeviceUUID()
+	prof := deviceProfileForSeed(deviceID)
 	headers := map[string][]string{
-		"X-No-Authorization":   {"true"},
-		"X-No-User-Id":         {"true"},
-		"X-No-Enterprise-Id":   {"true"},
-		"X-No-Department-Info": {"true"},
+		"X-No-Authorization":        {"true"},
+		"X-No-User-Id":              {"true"},
+		"X-No-Enterprise-Id":        {"true"},
+		"X-No-Department-Info":      {"true"},
+		"X-Device-Id":               {deviceID},
+		"X-Channel-Device-Id":       {deviceID},
+		"X-Device-Name":             {encodeDeviceNameHeader(prof.DeviceName)},
+		"X-Client-Platform-Version": {prof.platformVersion()},
 	}
 	if tok := s.resolveDeviceTokenForSite(chosen.id, ""); tok != "" {
 		headers["X-Device-Token"] = []string{tok}
@@ -416,14 +431,14 @@ func (s *Service) start(ctx context.Context, req loginRequest, call func(string,
 		return nil, err
 	}
 	query := page.Query()
-	query.Set("version", appVersion)
+	query.Set("version", defaultAppVersionForSite(chosen.id))
 	query.Set("loginSessionId", browserSession)
 	page.RawQuery = query.Encode()
 	if ctx.Err() != nil || !time.Now().Before(expires) {
 		return nil, failure("login_cancelled", "browser login was cancelled or expired", 408)
 	}
 	sessCtx, cancel := context.WithDeadline(context.Background(), expires)
-	sess := &session{gate: make(chan struct{}, 1), ctx: sessCtx, cancel: cancel, site: chosen, upstreamState: got.State}
+	sess := &session{gate: make(chan struct{}, 1), ctx: sessCtx, cancel: cancel, site: chosen, upstreamState: got.State, deviceID: deviceID}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -583,7 +598,7 @@ func (s *Service) poll(ctx context.Context, req loginRequest, call func(string, 
 	if cancelled() {
 		return invalidSession(), nil
 	}
-	auth, err := makeAuth(sess.site, *sess.token, who, ent)
+	auth, err := makeAuthWithDeviceID(sess.site, *sess.token, who, ent, sess.deviceID)
 	if err != nil {
 		return PollResponse{Status: "error", Message: "WorkBuddy returned invalid browser credentials"}, nil
 	}
@@ -595,6 +610,7 @@ func (s *Service) poll(ctx context.Context, req loginRequest, call func(string, 
 	if cancelled() {
 		return invalidSession(), nil
 	}
+	s.schedulePostLoginPresence(auth, req.HostCallbackID, call)
 	return PollResponse{Status: "success", Auth: auth}, nil
 }
 
@@ -670,6 +686,9 @@ func request(ctx context.Context, chosen site, callbackID string, call func(stri
 		Data json.RawMessage `json:"data"`
 	}
 	status := envelope.Result.StatusCode
+	if isAuthGatewayUnavailable(status, envelope.Result.Headers, envelope.Result.Body) {
+		return &upstreamError{status: status, authReason: "auth_gateway_unavailable"}
+	}
 	authReason := authenticationReason(status, envelope.Result.Headers, envelope.Result.Body)
 	if status == 401 || status >= 500 || authReason != "" {
 		return &upstreamError{status: status, invalidToken: authReason == "invalid_token", authReason: authReason}

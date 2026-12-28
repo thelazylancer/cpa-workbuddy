@@ -74,6 +74,9 @@ func mergeCredentialTokens(base, next credential) credential {
 	base.ExpiresAt = next.ExpiresAt
 	base.RefreshExpiresAt = next.RefreshExpiresAt
 	base.Generation = next.Generation
+	if base.DeviceID == "" && next.DeviceID != "" {
+		base.DeviceID = next.DeviceID
+	}
 	if base.ModelSnapshot == nil || next.ModelSnapshot != nil && !base.ModelSnapshot.CapturedAt.After(next.ModelSnapshot.CapturedAt) {
 		base.ModelSnapshot = next.ModelSnapshot
 		base.ModelDiscoveryFailure = next.ModelDiscoveryFailure
@@ -240,7 +243,13 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 				wait := clampRefreshRateLimitWait(detail.retryAfter)
 				account.rateLimitedUntil = time.Now().Add(wait)
 			} else if detail.code == 12153 || detail.authReason == "invalid_grant" || detail.authReason == "revoked" {
-				if adoptedAuth, adoptedCred, ok := s.tryAdoptRotatedFromHost(auth, stored, call); ok {
+				if adoptedAuth, adoptedCred, relogged, ok := s.tryAdoptRotatedFromHost(auth, stored, call); ok {
+					// A concurrent re-login changed Generation: adopt the new session
+					// directly and NEVER send its fresh RT to /token/refresh.
+					if relogged {
+						account.results[key] = &tokenRotation{sourceAccess: stored.AccessToken, next: adoptedCred, at: time.Now()}
+						return adoptedAuth, ModelResponse{}, false, nil
+					}
 					if adoptedCred.ExpiresAt.After(time.Now().Add(refreshLead)) && adoptedCred.AccessToken != stored.AccessToken {
 						account.results[key] = &tokenRotation{sourceAccess: stored.AccessToken, next: adoptedCred, at: time.Now()}
 						return adoptedAuth, ModelResponse{}, false, nil
@@ -257,6 +266,9 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 					}
 				}
 			}
+			if err != nil && (detail.status == http.StatusUnauthorized || detail.code == 12153 || detail.authReason == "revoked" || detail.authReason == "invalid_grant") {
+				s.probeSessionStatusAsync(auth.ID, chosen, stored, callbackID, call)
+			}
 		}
 		if err != nil {
 			return AuthData{}, ModelResponse{}, false, refreshFailure(err)
@@ -266,7 +278,27 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 	if !token.valid() {
 		return AuthData{}, ModelResponse{}, false, failure("invalid_refresh_response", "WorkBuddy returned invalid renewed credentials", 502)
 	}
-	token.resolveExpiry(time.Now())
+	now := time.Now()
+	token.resolveExpiry(now)
+	sameExpiredAT := token.AccessToken == stored.AccessToken && !stored.ExpiresAt.IsZero() && !time.UnixMilli(token.ExpiresAt).After(now)
+	rtRotated := token.RefreshToken != "" && token.RefreshToken != stored.RefreshToken
+	if sameExpiredAT {
+		if rtRotated {
+			// Persist rotated one-time RT to avoid losing it, but still report error.
+			partial := stored
+			partial.RefreshToken = token.RefreshToken
+			if token.RefreshExpiresAt > 0 {
+				rexp := time.UnixMilli(token.RefreshExpiresAt).UTC()
+				partial.RefreshExpiresAt = &rexp
+			} else {
+				partial.RefreshExpiresAt = nil
+			}
+			if pAuth, pErr := rotatedAuth(auth, partial); pErr == nil {
+				_ = hostAuthSaveCredential(call, hostAuthRecord{AuthIndex: "", FileName: auth.FileName, Stored: stored}, pAuth)
+			}
+		}
+		return AuthData{}, ModelResponse{}, false, failure("refresh_access_expired", "WorkBuddy refresh returned an already-expired access token", 401)
+	}
 	next := stored
 	next.AccessToken = token.AccessToken
 	if token.RefreshToken != "" {
@@ -282,11 +314,17 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 	if token.RefreshExpiresAt > 0 {
 		expiry := time.UnixMilli(token.RefreshExpiresAt).UTC()
 		next.RefreshExpiresAt = &expiry
+	} else if rtRotated {
+		// New RT had no explicit refreshExpiresIn/exp; do not inherit old RT's expiry.
+		next.RefreshExpiresAt = nil
 	}
 	nextAuth, err := rotatedAuth(auth, next)
 	if err != nil {
 		return AuthData{}, ModelResponse{}, false, err
 	}
+	// Publish rotated tokens before slow /v3/config model discovery so waiters
+	// never stay blocked or accidentally reuse the spent refresh token.
+	account.results[key] = &tokenRotation{sourceAccess: stored.AccessToken, next: next, at: time.Now()}
 	var resp ModelResponse
 	var discErr error
 	if captureDiscovery {
@@ -345,16 +383,16 @@ func formatClampedRefreshRetryAfter(retryAfter string) string {
 	return strconv.FormatInt(int64(d/time.Second), 10)
 }
 
-func (s *Service) tryAdoptRotatedFromHost(auth AuthData, current credential, call func(string, []byte) ([]byte, error)) (AuthData, credential, bool) {
+func (s *Service) tryAdoptRotatedFromHost(auth AuthData, current credential, call func(string, []byte) ([]byte, error)) (AuthData, credential, bool, bool) {
 	if call == nil {
 		call = s.currentHostCall()
 	}
 	if call == nil {
-		return AuthData{}, credential{}, false
+		return AuthData{}, credential{}, false, false
 	}
 	entries, err := hostAuthList(call)
 	if err != nil {
-		return AuthData{}, credential{}, false
+		return AuthData{}, credential{}, false, false
 	}
 	for _, entry := range entries {
 		if entry.ID != auth.ID || entry.AuthIndex == "" {
@@ -362,14 +400,22 @@ func (s *Service) tryAdoptRotatedFromHost(auth AuthData, current credential, cal
 		}
 		rec, err := hostAuthGet(call, entry.AuthIndex)
 		if err != nil {
-			return AuthData{}, credential{}, false
+			return AuthData{}, credential{}, false, false
+		}
+		// Never regress to an older credential written before current.
+		if !current.ExpiresAt.IsZero() && !rec.Stored.ExpiresAt.IsZero() && rec.Stored.ExpiresAt.Before(current.ExpiresAt) {
+			return AuthData{}, credential{}, false, false
+		}
+		relogged := current.Generation != "" && rec.Stored.Generation != "" && rec.Stored.Generation != current.Generation
+		if relogged {
+			return rec.Auth, rec.Stored, true, true
 		}
 		if rec.Stored.RefreshToken != "" && rec.Stored.RefreshToken != current.RefreshToken {
-			return rec.Auth, rec.Stored, true
+			return rec.Auth, rec.Stored, false, true
 		}
-		return AuthData{}, credential{}, false
+		return AuthData{}, credential{}, false, false
 	}
-	return AuthData{}, credential{}, false
+	return AuthData{}, credential{}, false, false
 }
 
 func (s *Service) refresh(ctx context.Context, raw []byte, call func(string, []byte) ([]byte, error)) (RefreshResponse, error) {
