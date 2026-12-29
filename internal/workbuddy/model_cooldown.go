@@ -56,6 +56,11 @@ func (s *Service) recordModelCooldown(authIndex, model string, err *Error) {
 	if s.cooldowns == nil {
 		s.cooldowns = make(map[modelCooldownKey]ModelCooldown)
 	}
+	if existing, ok := s.cooldowns[key]; ok && !existing.ResetAt.Before(entry.ResetAt) {
+		// Preserve longer active cooldown deadlines when responses arrive out of order.
+		s.pruneModelCooldownsLocked(now)
+		return
+	}
 	s.cooldowns[key] = entry
 	s.pruneModelCooldownsLocked(now)
 }

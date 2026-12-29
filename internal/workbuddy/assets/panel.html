@@ -6944,6 +6944,7 @@
       const accountIds = Array.from(document.querySelectorAll(".transfer-select:checked"))
         .map(input => input.dataset.authIndex).filter(Boolean);
       if (accountIds.length === 0) { showToast("请先勾选要导出的账号", "error"); return; }
+      if (!window.confirm(`即将导出 ${accountIds.length} 个账号，JSON 文件中包含明文 access_token 和 refresh_token，请妥善保管。是否继续？`)) return;
       activeTransferOp = "export";
       refreshToolbarButtons();
       try {

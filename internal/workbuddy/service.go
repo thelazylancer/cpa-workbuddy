@@ -127,6 +127,8 @@ type Service struct {
 	acctLocks            map[string]*sync.Mutex
 	billingMu            sync.RWMutex
 	billingCache         map[string]AccountBillingSnapshot
+	billingFlights       map[string]*billingFlight
+	billingBackoff       map[string]time.Time
 	schedMu              sync.Mutex
 	schedStarted         bool
 	schedWake            chan struct{}
@@ -539,7 +541,15 @@ func (s *Service) poll(ctx context.Context, req loginRequest, call func(string, 
 		}
 		if transient(err, code) {
 			keep = true
-			return PollResponse{Status: "pending", Message: "waiting for browser sign-in"}, nil
+			msg := "waiting for browser sign-in"
+			if ue, ok := err.(*upstreamError); ok && ue.status == 429 {
+				if ue.retryAfter != "" {
+					msg = "waiting for browser sign-in (rate limited; retry after " + ue.retryAfter + "s)"
+				} else {
+					msg = "waiting for browser sign-in (rate limited)"
+				}
+			}
+			return PollResponse{Status: "pending", Message: msg}, nil
 		}
 		return PollResponse{Status: "error", Message: "WorkBuddy browser sign-in failed"}, nil
 	}
@@ -610,6 +620,7 @@ func (s *Service) poll(ctx context.Context, req loginRequest, call func(string, 
 	if cancelled() {
 		return invalidSession(), nil
 	}
+	s.invalidateBillingCache(auth.ID, accountBillingKey(auth.ID, ""))
 	s.schedulePostLoginPresence(auth, req.HostCallbackID, call)
 	return PollResponse{Status: "success", Auth: auth}, nil
 }
@@ -644,6 +655,68 @@ func publicUpstreamError(err error) error {
 	return failure("upstream_error", "WorkBuddy browser request failed", 502)
 }
 
+func detectRefreshThrottle(status int, headers map[string][]string, body []byte) (bool, int, string) {
+	headerRetry := safeRetryAfter(chatHeader(headers, "Retry-After"))
+	bodyRetry := ""
+	foundCode := 0
+	var visit func(json.RawMessage, int)
+	visit = func(raw json.RawMessage, depth int) {
+		if depth > 4 || len(raw) == 0 {
+			return
+		}
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(raw, &obj) != nil || obj == nil {
+			return
+		}
+		if foundCode == 0 {
+			for _, name := range [...]string{"code", "errcode", "errCode", "error_code"} {
+				r := obj[name]
+				if len(r) == 0 || string(r) == "null" {
+					continue
+				}
+				val := strings.Trim(strings.TrimSpace(string(r)), `"`)
+				if parsed, err := strconv.Atoi(val); err == nil && (parsed == 429 || parsed == 6020) {
+					foundCode = parsed
+					break
+				}
+			}
+		}
+		if bodyRetry == "" {
+			bodyRetry = readUpstreamRetryAfter(obj)
+		}
+		if bodyRetry == "" {
+			if rawPolicy, ok := obj["retry_policy"]; ok {
+				var policy struct {
+					RetryAfter json.RawMessage `json:"retry_after"`
+				}
+				if json.Unmarshal(rawPolicy, &policy) == nil && len(policy.RetryAfter) > 0 {
+					var text string
+					if json.Unmarshal(policy.RetryAfter, &text) != nil {
+						text = strings.Trim(strings.TrimSpace(string(policy.RetryAfter)), `"`)
+					}
+					if safe := safeRetryAfter(text); safe != "" {
+						bodyRetry = safe
+					}
+				}
+			}
+		}
+		visit(obj["data"], depth+1)
+		visit(obj["error"], depth+1)
+	}
+	visit(body, 0)
+	retryAfter := headerRetry
+	if retryAfter == "" {
+		retryAfter = bodyRetry
+	}
+	if status == 429 {
+		return true, foundCode, retryAfter
+	}
+	if (status == 200 || status == 400 || status == 401 || status == 403) && foundCode != 0 {
+		return true, foundCode, retryAfter
+	}
+	return false, 0, ""
+}
+
 func request(ctx context.Context, chosen site, callbackID string, call func(string, []byte) ([]byte, error), method, path string, headers map[string][]string, body []byte, target any) error {
 	if ctx.Err() != nil {
 		return failure("login_cancelled", "browser login was cancelled or expired", 408)
@@ -651,11 +724,15 @@ func request(ctx context.Context, chosen site, callbackID string, call func(stri
 	if call == nil {
 		return failure("host_unavailable", "host HTTP callback is unavailable", 503)
 	}
+	isRefresh := path == "/v2/plugin/auth/token/refresh"
 	if headers == nil {
 		headers = make(map[string][]string)
 	}
 	headers["Content-Type"] = []string{"application/json"}
 	headers["Accept"] = []string{"application/json"}
+	if isRefresh {
+		headers["Cache-Control"] = []string{"no-store, no-cache"}
+	}
 	if len(headers["User-Agent"]) == 0 {
 		headers["User-Agent"] = []string{"WorkBuddy/" + appVersion}
 	}
@@ -681,11 +758,25 @@ func request(ctx context.Context, chosen site, callbackID string, call func(stri
 	if json.Unmarshal(reply, &envelope) != nil || !envelope.OK || envelope.Result.StatusCode < 100 || envelope.Result.StatusCode > 599 {
 		return failure("host_http_failed", "host returned an invalid HTTP response", 502)
 	}
+	if isRefresh {
+		if age := strings.TrimSpace(chatHeader(envelope.Result.Headers, "Age")); age != "" && age != "0" {
+			return failure("refresh_cached_response", "WorkBuddy returned a cached token refresh response", 502)
+		}
+	}
 	var data struct {
 		Code json.RawMessage `json:"code"`
 		Data json.RawMessage `json:"data"`
 	}
 	status := envelope.Result.StatusCode
+	if isRefresh {
+		if throttled, tCode, retryAfter := detectRefreshThrottle(status, envelope.Result.Headers, envelope.Result.Body); throttled {
+			return &upstreamError{
+				status:     429,
+				code:       tCode,
+				retryAfter: retryAfter,
+			}
+		}
+	}
 	if isAuthGatewayUnavailable(status, envelope.Result.Headers, envelope.Result.Body) {
 		return &upstreamError{status: status, authReason: "auth_gateway_unavailable"}
 	}

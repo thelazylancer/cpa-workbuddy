@@ -238,13 +238,21 @@ func (f *flexFloat) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+type billingFlight struct {
+	done chan struct{}
+	snap QuotaSnapshot
+	err  error
+}
+
 type apiCallError struct {
-	status       int
-	code         int
-	message      string
-	invalidToken bool
-	unreadable   bool
-	restricted   bool
+	status             int
+	code               int
+	message            string
+	invalidToken       bool
+	unreadable         bool
+	restricted         bool
+	gatewayUnavailable bool
+	retryAfter         string
 }
 
 func (e *apiCallError) Error() string {
@@ -273,6 +281,19 @@ func accountBillingKey(authID, authIndex string) string {
 		return trimmed
 	}
 	return strings.TrimSpace(authIndex)
+}
+
+func (s *Service) invalidateBillingCache(keys ...string) {
+	s.billingMu.Lock()
+	defer s.billingMu.Unlock()
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		delete(s.billingCache, k)
+		delete(s.billingBackoff, k)
+	}
 }
 
 func (s *Service) cacheQuota(key string, snap QuotaSnapshot) {
@@ -443,29 +464,122 @@ func (s *Service) fetchQuotaRPC(ctx context.Context, raw []byte, call func(strin
 	return quotaSnapshotToRPC(snap), nil
 }
 
+func parseBillingRetryAfter(retryAfter string) time.Duration {
+	if retryAfter != "" {
+		if secs, err := strconv.ParseInt(strings.TrimSpace(retryAfter), 10, 64); err == nil && secs > 0 {
+			return min(max(time.Duration(secs)*time.Second, 5*time.Second), 6*time.Hour)
+		}
+		if when, err := http.ParseTime(retryAfter); err == nil {
+			return min(max(time.Until(when), 5*time.Second), 6*time.Hour)
+		}
+	}
+	return 0
+}
+
 // FetchAccountQuota queries WorkBuddy quota and package balances for a credential.
 func (s *Service) FetchAccountQuota(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), authIndex string, inlineStorage []byte) (QuotaSnapshot, error) {
 	rec, err := s.resolveAuthRecord(ctx, callbackID, call, authIndex, inlineStorage)
 	if err != nil {
 		return QuotaSnapshot{}, err
 	}
+	billingKey := accountBillingKey(rec.Auth.ID, rec.AuthIndex)
 	lockKey := rec.AuthIndex
 	if lockKey == "" {
 		lockKey = rec.Auth.ID
 	}
+
+	s.billingMu.Lock()
+	if until := s.billingBackoff[billingKey]; !until.IsZero() && time.Now().Before(until) {
+		if cur, ok := s.billingCache[billingKey]; ok && cur.Quota != nil {
+			snap := *cur.Quota
+			s.billingMu.Unlock()
+			return pruneExpiredQuotaSnapshot(snap, time.Now()), nil
+		}
+		rem := max(int64(1), int64((time.Until(until)+time.Second-1)/time.Second))
+		s.billingMu.Unlock()
+		return QuotaSnapshot{}, &Error{
+			Code:       "quota_rate_limited",
+			Message:    "WorkBuddy quota endpoint is backing off after rate limit",
+			HTTPStatus: http.StatusTooManyRequests,
+			RetryAfter: strconv.FormatInt(rem, 10),
+		}
+	}
+	if s.billingFlights == nil {
+		s.billingFlights = make(map[string]*billingFlight)
+	}
+	if fl, ok := s.billingFlights[lockKey]; ok {
+		s.billingMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.snap, fl.err
+		case <-ctx.Done():
+			return QuotaSnapshot{}, failure("request_cancelled", "WorkBuddy quota request was cancelled or expired", 408)
+		}
+	}
+	fl := &billingFlight{done: make(chan struct{})}
+	s.billingFlights[lockKey] = fl
+	s.billingMu.Unlock()
+
+	defer func() {
+		if r := recover(); r != nil {
+			fl.err = failure("internal_error", "WorkBuddy quota fetch panicked", 500)
+			s.billingMu.Lock()
+			delete(s.billingFlights, lockKey)
+			s.billingMu.Unlock()
+			close(fl.done)
+			panic(r)
+		}
+		s.billingMu.Lock()
+		delete(s.billingFlights, lockKey)
+		s.billingMu.Unlock()
+		close(fl.done)
+	}()
+
 	mu := s.accountLock(lockKey)
 	mu.Lock()
 	defer mu.Unlock()
 
-	snap, nextRec, err := s.fetchQuotaWithRefresh(ctx, callbackID, call, rec)
-	if err != nil {
-		return QuotaSnapshot{}, err
+	snap, nextRec, rawErr := s.fetchQuotaWithRefreshRaw(ctx, callbackID, call, rec)
+	if rawErr != nil {
+		if apiErr, ok := rawErr.(*apiCallError); ok {
+			wait := parseBillingRetryAfter(apiErr.retryAfter)
+			if wait == 0 && apiErr.restricted {
+				wait = 30 * time.Minute
+			}
+			if wait > 0 && billingKey != "" {
+				s.billingMu.Lock()
+				if s.billingBackoff == nil {
+					s.billingBackoff = make(map[string]time.Time)
+				}
+				deadline := time.Now().Add(wait)
+				if existing := s.billingBackoff[billingKey]; existing.Before(deadline) {
+					s.billingBackoff[billingKey] = deadline
+				}
+				s.billingMu.Unlock()
+			}
+		}
+		fl.err = toPublicError(rawErr)
+		return QuotaSnapshot{}, fl.err
+	}
+	if billingKey != "" {
+		s.billingMu.Lock()
+		delete(s.billingBackoff, billingKey)
+		s.billingMu.Unlock()
 	}
 	s.cacheQuota(accountBillingKey(nextRec.Auth.ID, nextRec.AuthIndex), snap)
+	fl.snap = snap
 	return snap, nil
 }
 
 func (s *Service) fetchQuotaWithRefresh(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord) (QuotaSnapshot, hostAuthRecord, error) {
+	snap, nextRec, err := s.fetchQuotaWithRefreshRaw(ctx, callbackID, call, rec)
+	if err != nil {
+		return QuotaSnapshot{}, nextRec, toPublicError(err)
+	}
+	return snap, nextRec, nil
+}
+
+func (s *Service) fetchQuotaWithRefreshRaw(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord) (QuotaSnapshot, hostAuthRecord, error) {
 	snap, err := fetchQuotaForRecord(ctx, callbackID, call, rec, time.Now())
 	if err != nil && isAPIUnauthorized(err) {
 		if refreshed, rErr := s.refreshAndSaveRecord(ctx, callbackID, call, rec); rErr == nil {
@@ -474,7 +588,7 @@ func (s *Service) fetchQuotaWithRefresh(ctx context.Context, callbackID string, 
 		}
 	}
 	if err != nil {
-		return QuotaSnapshot{}, rec, toPublicError(err)
+		return QuotaSnapshot{}, rec, err
 	}
 	return snap, rec, nil
 }
@@ -1435,9 +1549,10 @@ func callWorkBuddyAPIWithHeaders(ctx context.Context, rec hostAuthRecord, callba
 	rawBody := bytes.TrimSpace(envelope.Result.Body)
 	if isAuthGatewayUnavailable(status, envelope.Result.Headers, rawBody) {
 		return nil, &apiCallError{
-			status:     status,
-			unreadable: true,
-			message:    fmt.Sprintf("auth gateway unavailable (%d)", status),
+			status:             status,
+			unreadable:         true,
+			gatewayUnavailable: true,
+			message:            fmt.Sprintf("auth gateway unavailable (%d)", status),
 		}
 	}
 	authReason := authenticationReason(status, envelope.Result.Headers, rawBody)
@@ -1449,7 +1564,11 @@ func callWorkBuddyAPIWithHeaders(ctx context.Context, rec hostAuthRecord, callba
 		}
 	}
 	if status >= 500 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests {
-		errObj := &apiCallError{status: status, message: fmt.Sprintf("WorkBuddy upstream HTTP %d", status)}
+		errObj := &apiCallError{
+			status:     status,
+			message:    fmt.Sprintf("WorkBuddy upstream HTTP %d", status),
+			retryAfter: safeRetryAfter(chatHeader(envelope.Result.Headers, "Retry-After")),
+		}
 		var env429 struct {
 			Code    json.RawMessage `json:"code"`
 			Message string          `json:"message"`
@@ -1527,7 +1646,7 @@ func callWorkBuddyAPIWithHeaders(ctx context.Context, rec hostAuthRecord, callba
 
 func isAPIUnauthorized(err error) bool {
 	apiErr, ok := err.(*apiCallError)
-	return ok && (apiErr.status == http.StatusUnauthorized || apiErr.invalidToken)
+	return ok && !apiErr.gatewayUnavailable && !apiErr.unreadable && (apiErr.status == http.StatusUnauthorized || apiErr.invalidToken)
 }
 
 func toPublicError(err error) error {
@@ -1535,11 +1654,18 @@ func toPublicError(err error) error {
 		return e
 	}
 	if apiErr, ok := err.(*apiCallError); ok {
+		if apiErr.gatewayUnavailable {
+			return failure("auth_gateway_unavailable", "WorkBuddy authentication gateway is temporarily unavailable", http.StatusServiceUnavailable)
+		}
 		status := apiErr.status
 		if status == 0 || (status >= 200 && status < 300) {
 			status = 502
 		}
-		return failure("upstream_error", apiErr.Error(), status)
+		out := failure("upstream_error", apiErr.Error(), status)
+		if apiErr.retryAfter != "" {
+			out.RetryAfter = apiErr.retryAfter
+		}
+		return out
 	}
 	return failure("upstream_error", err.Error(), 502)
 }

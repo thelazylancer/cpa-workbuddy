@@ -65,6 +65,13 @@ func TestRefreshErrorsPreserveManagerClassificationWithoutPersistence(t *testing
 			}
 			h.onRefresh = nil
 			result, err := invoke(s, context.Background(), "auth.refresh", refreshWire(auth), h.call)
+			if tc.status == 429 {
+				detail, ok := errors.AsType[*workbuddy.Error](err)
+				if !ok || detail.Code != "refresh_rate_limited" || detail.HTTPStatus != 429 || len(h.refreshes) != 1 {
+					t.Fatalf("expected 429 refresh backoff to block immediate retry, got err=%v calls=%d", err, len(h.refreshes))
+				}
+				return
+			}
 			if err != nil || result.(workbuddy.RefreshResponse).Auth.Metadata["access_token"] != "access-next" || len(h.refreshes) != 2 {
 				t.Fatalf("plugin cached a failed refresh or retained terminal state: %v", err)
 			}

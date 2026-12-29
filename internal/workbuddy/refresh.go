@@ -11,10 +11,11 @@ import (
 )
 
 const (
-	refreshLead             = 5 * time.Minute
-	refreshResultLifetime   = time.Minute
-	refreshRateLimitMinWait = 300 * time.Second
-	refreshRateLimitMaxWait = 21600 * time.Second
+	refreshLead                  = 5 * time.Minute
+	refreshResultLifetime        = time.Minute
+	refreshRateLimitMinWait      = 300 * time.Second
+	refreshRateLimitMaxWait      = 21600 * time.Second
+	refreshRateLimitTrustMaxWait = 24 * time.Hour
 )
 
 type refreshRequest struct {
@@ -44,7 +45,8 @@ type tokenRotation struct {
 type refreshAccount struct {
 	gate             chan struct{}
 	results          map[rotationKey]*tokenRotation
-	rateLimitedUntil time.Time
+	rateLimitedUntil map[rotationKey]time.Time
+	unsaved          map[string]struct{}
 }
 
 func checkedAuth(id, authProvider string, raw []byte, metadata map[string]any) (AuthData, error) {
@@ -95,6 +97,9 @@ func rotatedAuth(base AuthData, next credential) (AuthData, error) {
 
 func refreshFailure(err error) error {
 	if detail, ok := errors.AsType[*upstreamError](err); ok {
+		if detail.authReason == "auth_gateway_unavailable" {
+			return failure("auth_gateway_unavailable", "WorkBuddy authentication gateway is temporarily unavailable", 503)
+		}
 		if detail.authReason == "invalid_grant" || detail.authReason == "revoked" {
 			return failure("invalid_grant", "WorkBuddy refused the refresh grant; sign in again", 401)
 		}
@@ -178,7 +183,12 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 	}
 	account := s.refreshes[auth.ID]
 	if account == nil {
-		account = &refreshAccount{gate: make(chan struct{}, 1), results: make(map[rotationKey]*tokenRotation)}
+		account = &refreshAccount{
+			gate:             make(chan struct{}, 1),
+			results:          make(map[rotationKey]*tokenRotation),
+			rateLimitedUntil: make(map[rotationKey]time.Time),
+			unsaved:          make(map[string]struct{}),
+		}
 		s.refreshes[auth.ID] = account
 	}
 	s.mu.Unlock()
@@ -200,14 +210,25 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 			delete(account.results, key)
 		}
 	}
+	nowCheck := time.Now()
+	for k, until := range account.rateLimitedUntil {
+		if !nowCheck.Before(until) {
+			delete(account.rateLimitedUntil, k)
+		}
+	}
 	key := rotationKey{stored.RefreshToken, stored.Generation}
+	if account.unsaved != nil {
+		if _, blocked := account.unsaved[stored.RefreshToken]; blocked {
+			return AuthData{}, ModelResponse{}, false, failure("refresh_rotation_unsaved", "WorkBuddy refresh token rotation was not saved; sign in again", 401)
+		}
+	}
 	if cached := account.results[key]; cached != nil &&
 		(cached.sourceAccess == stored.AccessToken || (cached.next.AccessToken == stored.AccessToken && cached.next.RefreshToken == stored.RefreshToken)) {
 		nextAuth, err := rotatedAuth(auth, cached.next)
 		return nextAuth, ModelResponse{}, false, err
 	}
-	if !account.rateLimitedUntil.IsZero() && time.Now().Before(account.rateLimitedUntil) {
-		rem := time.Until(account.rateLimitedUntil)
+	if until := account.rateLimitedUntil[key]; !until.IsZero() && nowCheck.Before(until) {
+		rem := until.Sub(nowCheck)
 		secs := max(int64(1), int64((rem+time.Second-1)/time.Second))
 		return AuthData{}, ModelResponse{}, false, &Error{
 			Code:       "refresh_rate_limited",
@@ -236,17 +257,28 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 	if tok := s.resolveDeviceTokenForSite(chosen.id, stored.UID); tok != "" {
 		headers["X-Device-Token"] = []string{tok}
 	}
+	recordRateLimit := func(k rotationKey, retryAfter string) {
+		wait := clampRefreshRateLimitWait(retryAfter)
+		deadline := time.Now().Add(wait)
+		if account.rateLimitedUntil == nil {
+			account.rateLimitedUntil = make(map[rotationKey]time.Time)
+		}
+		if existing := account.rateLimitedUntil[k]; existing.After(deadline) {
+			return
+		}
+		account.rateLimitedUntil[k] = deadline
+	}
 	var token tokenData
 	if err := request(ctx, chosen, callbackID, call, "POST", "/v2/plugin/auth/token/refresh", headers, []byte("{}"), &token); err != nil {
 		if detail, ok := errors.AsType[*upstreamError](err); ok {
-			if detail.status == 429 && detail.retryAfter != "" {
-				wait := clampRefreshRateLimitWait(detail.retryAfter)
-				account.rateLimitedUntil = time.Now().Add(wait)
+			if detail.status == 429 {
+				recordRateLimit(key, detail.retryAfter)
 			} else if detail.code == 12153 || detail.authReason == "invalid_grant" || detail.authReason == "revoked" {
 				if adoptedAuth, adoptedCred, relogged, ok := s.tryAdoptRotatedFromHost(auth, stored, call); ok {
 					// A concurrent re-login changed Generation: adopt the new session
 					// directly and NEVER send its fresh RT to /token/refresh.
 					if relogged {
+						s.invalidateBillingCache(auth.ID, accountBillingKey(adoptedAuth.ID, ""))
 						account.results[key] = &tokenRotation{sourceAccess: stored.AccessToken, next: adoptedCred, at: time.Now()}
 						return adoptedAuth, ModelResponse{}, false, nil
 					}
@@ -255,26 +287,35 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 						return adoptedAuth, ModelResponse{}, false, nil
 					}
 					if adoptedCred.RefreshToken != "" && adoptedCred.RefreshToken != stored.RefreshToken {
+						adoptedKey := rotationKey{adoptedCred.RefreshToken, adoptedCred.Generation}
 						headers["X-Refresh-Token"] = []string{adoptedCred.RefreshToken}
 						token = tokenData{}
 						if retryErr := request(ctx, chosen, callbackID, call, "POST", "/v2/plugin/auth/token/refresh", headers, []byte("{}"), &token); retryErr == nil && token.valid() {
 							stored = adoptedCred
 							err = nil
 						} else if retryErr != nil {
+							if retryDetail, ok := errors.AsType[*upstreamError](retryErr); ok && retryDetail.status == 429 {
+								recordRateLimit(adoptedKey, retryDetail.retryAfter)
+								recordRateLimit(key, retryDetail.retryAfter)
+							}
 							err = retryErr
 						}
 					}
 				}
 			}
-			if err != nil && (detail.status == http.StatusUnauthorized || detail.code == 12153 || detail.authReason == "revoked" || detail.authReason == "invalid_grant") {
-				s.probeSessionStatusAsync(auth.ID, chosen, stored, callbackID, call)
+			if err != nil {
+				finalDetail, isUpstream := errors.AsType[*upstreamError](err)
+				if isUpstream && finalDetail.authReason != "auth_gateway_unavailable" &&
+					(finalDetail.status == http.StatusUnauthorized || finalDetail.code == 12153 || finalDetail.authReason == "revoked" || finalDetail.authReason == "invalid_grant") {
+					s.probeSessionStatusAsync(auth.ID, chosen, stored, callbackID, call)
+				}
 			}
 		}
 		if err != nil {
 			return AuthData{}, ModelResponse{}, false, refreshFailure(err)
 		}
 	}
-	account.rateLimitedUntil = time.Time{}
+	delete(account.rateLimitedUntil, key)
 	if !token.valid() {
 		return AuthData{}, ModelResponse{}, false, failure("invalid_refresh_response", "WorkBuddy returned invalid renewed credentials", 502)
 	}
@@ -293,8 +334,17 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 			} else {
 				partial.RefreshExpiresAt = nil
 			}
+			saved := false
 			if pAuth, pErr := rotatedAuth(auth, partial); pErr == nil {
-				_ = hostAuthSaveCredential(call, hostAuthRecord{AuthIndex: "", FileName: auth.FileName, Stored: stored}, pAuth)
+				if saveErr := hostAuthSaveCredential(call, hostAuthRecord{AuthIndex: "", FileName: auth.FileName, Stored: stored}, pAuth); saveErr == nil {
+					saved = true
+				}
+			}
+			if !saved {
+				if account.unsaved == nil {
+					account.unsaved = make(map[string]struct{})
+				}
+				account.unsaved[stored.RefreshToken] = struct{}{}
 			}
 		}
 		return AuthData{}, ModelResponse{}, false, failure("refresh_access_expired", "WorkBuddy refresh returned an already-expired access token", 401)
@@ -359,7 +409,7 @@ func clampRefreshRateLimitWait(retryAfter string) time.Duration {
 			if d < refreshRateLimitMinWait {
 				return refreshRateLimitMinWait
 			}
-			if d > refreshRateLimitMaxWait {
+			if d > refreshRateLimitTrustMaxWait {
 				return refreshRateLimitMaxWait
 			}
 			return d
@@ -369,7 +419,7 @@ func clampRefreshRateLimitWait(retryAfter string) time.Duration {
 			if d < refreshRateLimitMinWait {
 				return refreshRateLimitMinWait
 			}
-			if d > refreshRateLimitMaxWait {
+			if d > refreshRateLimitTrustMaxWait {
 				return refreshRateLimitMaxWait
 			}
 			return d

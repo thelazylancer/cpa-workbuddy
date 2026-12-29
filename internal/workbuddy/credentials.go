@@ -475,6 +475,9 @@ func credentialFromJSON(raw []byte) (credential, map[string]any, bool, error) {
 	if marker.Provider != provider || marker.Type != provider || marker.CredentialType != "browser" || marker.Version != credentialVersion {
 		return credential{}, nil, false, nil
 	}
+	if err := validateStrictJSONKeys(raw); err != nil {
+		return credential{}, nil, true, failure("invalid_credentials", err.Error(), 400)
+	}
 	var stored credential
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		return credential{}, nil, true, failure("invalid_credentials", "invalid WorkBuddy browser credentials", 400)

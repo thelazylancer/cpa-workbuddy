@@ -297,8 +297,13 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 			if closeErr != nil {
 				lease.reportCleanup("upstream", closeErr)
 			}
+			httpErr := chatHTTPFailure(opened.StatusCode, opened.Headers, body)
+			stopsReplay := httpErr.NoRetry || httpErr.RetryAfter != "" || httpErr.CredentialScoped ||
+				opened.StatusCode == http.StatusUnauthorized || opened.StatusCode == http.StatusPaymentRequired ||
+				opened.StatusCode == http.StatusForbidden || opened.StatusCode == http.StatusTooManyRequests ||
+				httpErr.UpstreamCode == "6020" || httpErr.UpstreamCode == "11140" || httpErr.UpstreamCode == "11158"
 			// Gzip plain-body fallback when upstream cannot parse compressed payload.
-			if !prepared.messages && !prepared.disableGzip && isGzipFallbackTrigger(opened.StatusCode, body) {
+			if !stopsReplay && !prepared.messages && !prepared.disableGzip && isGzipFallbackTrigger(opened.StatusCode, body) {
 				prepared.disableGzip = true
 				if err := prepared.encodeBody(); err != nil {
 					return nil, errors.Join(err, closeErr), false
@@ -306,7 +311,7 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 				continue
 			}
 			// CN multi-origin failover on transient gateway statuses (408/502/503/504).
-			if !prepared.messages && reqSiteID == "workbuddy" && s.Config().CNBackupOriginEnabled && isOriginFailoverStatus(opened.StatusCode) {
+			if !stopsReplay && !prepared.messages && reqSiteID == "workbuddy" && s.Config().CNBackupOriginEnabled && isOriginFailoverStatus(opened.StatusCode) {
 				s.recordOriginFailure(curOrigin)
 				if nextOrigin := s.pickCNChatOrigin(triedOrigins); nextOrigin != "" && !triedOrigins[nextOrigin] {
 					prepared.request.URL = replaceURLOrigin(prepared.request.URL, nextOrigin)
@@ -340,7 +345,7 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 				continue
 			}
 			// Intl /console/chat/completions fallback on confirmed 11128 channel check.
-			if !prepared.messages && !consoleRetried && reqSiteID == "workbuddy-ai" &&
+			if !httpErr.NoRetry && httpErr.RetryAfter == "" && !prepared.messages && !consoleRetried && reqSiteID == "workbuddy-ai" &&
 				isConfirmedChannelCheck(opened.StatusCode, body) &&
 				strings.Contains(prepared.request.URL, "/v2/chat/completions") {
 				consoleRetried = true
@@ -348,9 +353,8 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 				prepared.request.URL = strings.Replace(prepared.request.URL, "/v2/chat/completions", "/console/chat/completions", 1)
 				continue
 			}
-			httpErr := chatHTTPFailure(opened.StatusCode, opened.Headers, body)
 			// Single short retry for capacity queue waiting in non-fallback mode.
-			if !allowAdvance && !queueRetried && httpErr.Code == "upstream_queue_waiting" && (httpErr.UpstreamCode == "6020" || httpErr.UpstreamCode == "queue_waiting") {
+			if !httpErr.NoRetry && httpErr.RetryAfter == "" && !allowAdvance && !queueRetried && httpErr.Code == "upstream_queue_waiting" && (httpErr.UpstreamCode == "6020" || httpErr.UpstreamCode == "queue_waiting") {
 				queueRetried = true
 				delay := 1 * time.Second
 				if testing.Testing() {

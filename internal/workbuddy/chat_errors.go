@@ -42,9 +42,27 @@ const (
 )
 
 type upstreamFailure struct {
-	codes   []string
-	resetAt int64
-	noRetry bool
+	codes      []string
+	resetAt    int64
+	retryAfter string
+	noRetry    bool
+}
+
+func readUpstreamRetryAfter(value map[string]json.RawMessage) string {
+	for _, name := range [...]string{"retry_after", "retryAfter"} {
+		raw := value[name]
+		if len(raw) == 0 {
+			continue
+		}
+		var text string
+		if json.Unmarshal(raw, &text) != nil {
+			text = strings.Trim(strings.TrimSpace(string(raw)), `"`)
+		}
+		if safe := safeRetryAfter(text); safe != "" {
+			return safe
+		}
+	}
+	return ""
 }
 
 func readUpstreamFailure(body []byte) upstreamFailure {
@@ -79,13 +97,26 @@ func readUpstreamFailure(body []byte) upstreamFailure {
 		if result.resetAt == 0 {
 			result.resetAt = upstreamResetAt(value)
 		}
-		if !result.noRetry {
-			if rawPolicy, ok := value["retry_policy"]; ok {
-				var policy struct {
-					Retry *bool `json:"retry"`
-				}
-				if json.Unmarshal(rawPolicy, &policy) == nil && policy.Retry != nil && !*policy.Retry {
+		if result.retryAfter == "" {
+			result.retryAfter = readUpstreamRetryAfter(value)
+		}
+		if rawPolicy, ok := value["retry_policy"]; ok {
+			var policy struct {
+				Retry      *bool           `json:"retry"`
+				RetryAfter json.RawMessage `json:"retry_after"`
+			}
+			if json.Unmarshal(rawPolicy, &policy) == nil {
+				if !result.noRetry && policy.Retry != nil && !*policy.Retry {
 					result.noRetry = true
+				}
+				if result.retryAfter == "" && len(policy.RetryAfter) > 0 {
+					var text string
+					if json.Unmarshal(policy.RetryAfter, &text) != nil {
+						text = strings.Trim(strings.TrimSpace(string(policy.RetryAfter)), `"`)
+					}
+					if safe := safeRetryAfter(text); safe != "" {
+						result.retryAfter = safe
+					}
 				}
 			}
 		}
@@ -174,6 +205,28 @@ func chatCorrectionSignals(status int, body []byte) (refused, afterTools bool) {
 	return refused, afterTools
 }
 
+func is11140RateLimitOnly(text string) bool {
+	hasRateLimit := strings.Contains(text, "rate limit") ||
+		strings.Contains(text, "too many requests") ||
+		strings.Contains(text, "throttl") ||
+		strings.Contains(text, "频率") ||
+		strings.Contains(text, "限流") ||
+		strings.Contains(text, "请求过于频繁")
+	if !hasRateLimit {
+		return false
+	}
+	hasRestriction := strings.Contains(text, "restricted") ||
+		strings.Contains(text, "unusual activity") ||
+		strings.Contains(text, "异常行为") ||
+		strings.Contains(text, "異常行為") ||
+		strings.Contains(text, "suspended") ||
+		strings.Contains(text, "disabled") ||
+		strings.Contains(text, "banned") ||
+		strings.Contains(text, "封禁") ||
+		strings.Contains(text, "限制")
+	return !hasRestriction
+}
+
 func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Error {
 	if status < 400 || status > 599 {
 		status = http.StatusBadGateway
@@ -187,6 +240,9 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 	switch {
 	case upstream.has("10085"):
 		code, message, status, matched = "client_version_rejected", "WorkBuddy rejected the client version", http.StatusBadGateway, "10085"
+	case upstream.has("11140") && is11140RateLimitOnly(text):
+		code, message, status, matched = "transient_rate_limit", "WorkBuddy rate limit exceeded", http.StatusTooManyRequests, "11140"
+		credentialScoped = false
 	case upstream.has("11140") || strings.Contains(text, "account has been restricted due to unusual activity") || strings.Contains(text, "账号存在异常行为") || strings.Contains(text, "帳號存在異常行為"):
 		// Account restriction applies across every model on this credential;
 		// mark it credential-scoped and back off for 24h unless upstream
@@ -204,8 +260,8 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 		code, message, matched = "tool_continuation_rejected", "WorkBuddy rejected the tool continuation shape", "11153"
 	case upstream.has("11128") || upstream.has("11-128") || channelCheckCodeRE.Match(body) || strings.Contains(text, "unapproved channel") || strings.Contains(text, "illegal api invocation"):
 		code, message, matched = "channel_rejected", "WorkBuddy rejected the client prompt shape", "11128"
-	case status == http.StatusTooManyRequests && (strings.Contains(text, "queue.waiting.title") || upstream.has("6020") || upstream.has("6021") || upstream.has("6022")):
-		code, message = "upstream_queue_waiting", "WorkBuddy capacity queue is waiting; retry later without cooling the account"
+	case upstream.has("6020") || upstream.has("6021") || upstream.has("6022") || (status == http.StatusTooManyRequests && strings.Contains(text, "queue.waiting.title")):
+		code, message, status = "upstream_queue_waiting", "WorkBuddy capacity queue is waiting; retry later without cooling the account", http.StatusTooManyRequests
 		switch {
 		case upstream.has("6020"):
 			matched = "6020"
@@ -277,6 +333,9 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 	}
 	var modelResetAt time.Time
 	retryAfter := safeRetryAfter(chatHeader(headers, "Retry-After"))
+	if retryAfter == "" && upstream.retryAfter != "" {
+		retryAfter = upstream.retryAfter
+	}
 	if code == "account_restricted" && retryAfter == "" {
 		retryAfter = "86400"
 	}

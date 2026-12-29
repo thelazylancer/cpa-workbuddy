@@ -61,29 +61,27 @@ func parseTransferFile(raw []byte) ([]transferRecord, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, failure("invalid_transfer", "transfer file is empty", 400)
 	}
-	var parsed any
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	if !json.Valid(raw) {
 		return nil, failure("invalid_transfer", "transfer file is not valid JSON", 400)
 	}
-	items, ok := transferItems(parsed)
+	rawItems, ok := transferRawItems(raw)
 	if !ok {
 		return nil, failure("invalid_transfer", "transfer file must be a JSON array or an accounts/data/records wrapper", 400)
 	}
-	records := make([]transferRecord, 0, len(items))
-	for i, item := range items {
+	records := make([]transferRecord, 0, len(rawItems))
+	for i, itemRaw := range rawItems {
 		position := i + 1
-		object, ok := item.(map[string]any)
-		if !ok {
+		if err := validateStrictJSONKeys(itemRaw); err != nil {
+			records = append(records, transferRecord{problem: fmt.Sprintf("item %d: %s", position, err.Error())})
+			continue
+		}
+		var object map[string]any
+		if err := json.Unmarshal(itemRaw, &object); err != nil || object == nil {
 			records = append(records, transferRecord{problem: fmt.Sprintf("item %d is not an account object", position)})
 			continue
 		}
-		encoded, err := json.Marshal(object)
-		if err != nil {
-			records = append(records, transferRecord{problem: fmt.Sprintf("item %d cannot be encoded", position)})
-			continue
-		}
 		var record transferRecord
-		if err := json.Unmarshal(encoded, &record); err != nil {
+		if err := json.Unmarshal(itemRaw, &record); err != nil {
 			records = append(records, transferRecord{problem: fmt.Sprintf("item %d has an invalid field type", position)})
 			continue
 		}
@@ -257,24 +255,42 @@ func authRawAccount(record transferRecord) map[string]any {
 	return nil
 }
 
-func transferItems(parsed any) ([]any, bool) {
-	if items, ok := parsed.([]any); ok {
+func transferRawItems(raw []byte) ([]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, false
+	}
+	if trimmed[0] == '[' {
+		var items []json.RawMessage
+		if json.Unmarshal(trimmed, &items) != nil {
+			return nil, false
+		}
 		return items, true
 	}
-	object, ok := parsed.(map[string]any)
-	if !ok {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &object) != nil || object == nil {
 		return nil, false
 	}
 	for _, key := range []string{"accounts", "data", "records"} {
-		if items, ok := object[key].([]any); ok {
-			return items, true
+		if candidate := bytes.TrimSpace(object[key]); len(candidate) > 0 && candidate[0] == '[' {
+			var items []json.RawMessage
+			if json.Unmarshal(candidate, &items) == nil {
+				return items, true
+			}
 		}
 	}
 	for _, key := range []string{"data", "result"} {
-		if nested, ok := object[key].(map[string]any); ok {
+		if nestedRaw := bytes.TrimSpace(object[key]); len(nestedRaw) > 0 && nestedRaw[0] == '{' {
+			var nested map[string]json.RawMessage
+			if json.Unmarshal(nestedRaw, &nested) != nil {
+				continue
+			}
 			for _, inner := range []string{"accounts", "data", "records"} {
-				if items, ok := nested[inner].([]any); ok {
-					return items, true
+				if candidate := bytes.TrimSpace(nested[inner]); len(candidate) > 0 && candidate[0] == '[' {
+					var items []json.RawMessage
+					if json.Unmarshal(candidate, &items) == nil {
+						return items, true
+					}
 				}
 			}
 		}
