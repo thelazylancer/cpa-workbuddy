@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -17,8 +18,21 @@ var (
 	logIPv6RE     = regexp.MustCompile(`\[[0-9a-fA-F:]+\]`)
 )
 
-// sanitizeLogError masks embedded URL credentials and IP literals before
-// persisting transport or upstream failure details into request history.
+// truncateUTF8 caps s to at most maxBytes bytes without splitting a UTF-8 rune.
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
+// sanitizeLogError masks embedded URL credentials and IP literals, collapses
+// multiline bodies/whitespace onto one line, and truncates on a UTF-8 boundary
+// before persisting transport or upstream failure details into request history.
 func sanitizeLogError(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -27,10 +41,8 @@ func sanitizeLogError(raw string) string {
 	s = logURLCredsRE.ReplaceAllString(s, `${1}***@`)
 	s = logIPv4RE.ReplaceAllString(s, "[ip]")
 	s = logIPv6RE.ReplaceAllString(s, "[ip6]")
-	if len(s) > 400 {
-		s = s[:400]
-	}
-	return s
+	s = strings.Join(strings.Fields(s), " ")
+	return truncateUTF8(s, 400)
 }
 
 const (
@@ -67,6 +79,7 @@ func readUpstreamRetryAfter(value map[string]json.RawMessage) string {
 
 func readUpstreamFailure(body []byte) upstreamFailure {
 	var result upstreamFailure
+	unwrappedMsg := false
 	var visit func(json.RawMessage, int)
 	visit = func(raw json.RawMessage, depth int) {
 		if depth > 8 {
@@ -116,6 +129,21 @@ func readUpstreamFailure(body []byte) upstreamFailure {
 					}
 					if safe := safeRetryAfter(text); safe != "" {
 						result.retryAfter = safe
+					}
+				}
+			}
+		}
+		// Allow a single layer of embedded JSON unwrapping inside message/msg
+		// strings (e.g. `{"code":"14003","msg":"Model busy.","retry_after":60}`).
+		if !unwrappedMsg {
+			for _, field := range [...]string{"message", "msg"} {
+				var text string
+				if json.Unmarshal(value[field], &text) == nil {
+					trimmed := strings.TrimSpace(text)
+					if len(trimmed) > 1 && trimmed[0] == '{' && json.Valid([]byte(trimmed)) {
+						unwrappedMsg = true
+						visit(json.RawMessage(trimmed), depth+1)
+						break
 					}
 				}
 			}

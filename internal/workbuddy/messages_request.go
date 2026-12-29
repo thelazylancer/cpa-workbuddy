@@ -169,6 +169,14 @@ func readMessagesContent(raw json.RawMessage, message *chatMessage, model *Catal
 			if json.Unmarshal(block["id"], &id) != nil || id == "" || json.Unmarshal(block["name"], &name) != nil || name == "" || json.Unmarshal(block["input"], &input) != nil || input == nil {
 				return nil, false, invalid()
 			}
+			if compact := compactLongToolCallID(id); compact != id {
+				encoded, err := json.Marshal(compact)
+				if err != nil {
+					return nil, false, invalid()
+				}
+				block["id"] = encoded
+				changed = true
+			}
 			if message != nil {
 				message.toolUse = true
 			}
@@ -176,6 +184,14 @@ func readMessagesContent(raw json.RawMessage, message *chatMessage, model *Catal
 			var id string
 			if json.Unmarshal(block["tool_use_id"], &id) != nil || id == "" {
 				return nil, false, invalid()
+			}
+			if compact := compactLongToolCallID(id); compact != id {
+				encoded, err := json.Marshal(compact)
+				if err != nil {
+					return nil, false, invalid()
+				}
+				block["tool_use_id"] = encoded
+				changed = true
 			}
 			if message != nil {
 				message.toolResult = true

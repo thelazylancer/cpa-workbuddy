@@ -158,6 +158,12 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 		}
 		return nil, waveErr
 	}
+	if deadErr := s.sessionDead.check(reqSiteID, time.Now()); deadErr != nil {
+		if isTitle && titleMode == TitleInterceptFallback && shouldFallbackTitleError(deadErr) {
+			return respondSynthesizedTitle(req, streaming, call, synthesizeTitleText(titlePayload))
+		}
+		return nil, deadErr
+	}
 	if candidates, primaryModel, ok := s.fallbackCandidates(req); ok {
 		resp, err := s.executeWithFallback(ctx, req, streaming, call, candidates, primaryModel)
 		if err != nil && isTitle && titleMode == TitleInterceptFallback && shouldFallbackTitleError(err) {
@@ -202,6 +208,48 @@ func (s *Service) effectiveFirstEventTimeout(allowAdvance bool) time.Duration {
 	return 0
 }
 
+const largePayloadResetThreshold = 2 << 20
+
+func isEdgeResetTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "econnreset") ||
+		strings.Contains(low, "epipe") ||
+		strings.Contains(low, "unexpected eof") ||
+		strings.TrimSpace(low) == "eof" ||
+		strings.HasSuffix(low, ": eof")
+}
+
+func (s *Service) probeHiddenAuthOnLargeReset(ctx context.Context, req executorRequest, call func(string, []byte) ([]byte, error)) *Error {
+	if call == nil || len(req.StorageJSON) == 0 {
+		return nil
+	}
+	auth, err := checkedAuth(req.AuthID, req.AuthProvider, req.StorageJSON, req.Metadata)
+	if err != nil {
+		return nil
+	}
+	stored, _, handled, err := credentialFromJSON(auth.StorageJSON)
+	if err != nil || !handled {
+		return nil
+	}
+	chosen, err := credentialSite(stored)
+	if err != nil {
+		return nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	rec := hostAuthRecord{Auth: auth, Stored: stored, Site: chosen}
+	_, probeErr := callWorkBuddyAPI(probeCtx, rec, req.HostCallbackID, call, http.MethodGet, resourceSummaryPath, nil, nil)
+	if probeErr != nil && isAPIUnauthorized(probeErr) {
+		return failure("authentication_error", "WorkBuddy rejected credentials during large-payload reset probe", http.StatusUnauthorized)
+	}
+	return nil
+}
+
 func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, streaming bool, call func(string, []byte) ([]byte, error), prepared preparedChat, finish func(), allowAdvance, hasRemainingFree bool) (any, error, bool) {
 	signatureCorrected := false
 	queueRetried := false
@@ -223,6 +271,11 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 			StreamID   string              `json:"stream_id"`
 		}
 		if err := hostRPC(call, "host.http.do_stream", prepared.request, &opened); err != nil {
+			if len(prepared.request.Body) > largePayloadResetThreshold && isEdgeResetTransportErr(err) {
+				if authErr := s.probeHiddenAuthOnLargeReset(ctx, req, call); authErr != nil {
+					err = authErr
+				}
+			}
 			s.usage.record(UsageEvent{
 				AuthIndex: req.AuthID,
 				Site:      reqSiteID,
@@ -298,10 +351,19 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 				lease.reportCleanup("upstream", closeErr)
 			}
 			httpErr := chatHTTPFailure(opened.StatusCode, opened.Headers, body)
+			if httpErr.UpstreamCode == "12153" {
+				if opened, pause := s.sessionDead.recordHit(reqSiteID, req.AuthID, time.Now()); opened {
+					emitHostLog(call, req.HostCallbackID, "warn", "WorkBuddy 12153 session-dead breaker opened", map[string]any{
+						"site":    reqSiteID,
+						"pause_s": int(pause / time.Second),
+					})
+				}
+			}
 			stopsReplay := httpErr.NoRetry || httpErr.RetryAfter != "" || httpErr.CredentialScoped ||
 				opened.StatusCode == http.StatusUnauthorized || opened.StatusCode == http.StatusPaymentRequired ||
 				opened.StatusCode == http.StatusForbidden || opened.StatusCode == http.StatusTooManyRequests ||
-				httpErr.UpstreamCode == "6020" || httpErr.UpstreamCode == "11140" || httpErr.UpstreamCode == "11158"
+				httpErr.UpstreamCode == "6020" || httpErr.UpstreamCode == "11140" ||
+				httpErr.UpstreamCode == "11158" || httpErr.UpstreamCode == "14003"
 			// Gzip plain-body fallback when upstream cannot parse compressed payload.
 			if !stopsReplay && !prepared.messages && !prepared.disableGzip && isGzipFallbackTrigger(opened.StatusCode, body) {
 				prepared.disableGzip = true
@@ -373,6 +435,7 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 		if curOrigin != "" && reqSiteID == "workbuddy" {
 			s.recordOriginSuccess(curOrigin)
 		}
+		s.sessionDead.recordSuccess(reqSiteID)
 		if ctx.Err() != nil {
 			closeErr := cleanup()
 			return nil, errors.Join(failure("request_cancelled", "WorkBuddy request was cancelled or expired", 408), closeErr), false

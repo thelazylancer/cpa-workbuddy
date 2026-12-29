@@ -152,6 +152,7 @@ type Service struct {
 	guardFailures        map[string]time.Time
 	deviceTokenCache     deviceTokenCache
 	restrictionWave      *restrictionWaveState
+	sessionDead          *sessionDeadGate
 	originBreaker        *originBreakerState
 	gateway401           *gateway401Gate
 	presenceMu           sync.RWMutex
@@ -173,6 +174,7 @@ func New() *Service {
 		hbWake:          make(chan struct{}, 1),
 		usage:           newUsageTracker(),
 		restrictionWave: newRestrictionWaveState(),
+		sessionDead:     newSessionDeadGate(),
 		originBreaker:   newOriginBreakerState(),
 		gateway401:      newGateway401Gate(),
 		sessionPresence: make(map[string]*SessionPresenceState),
@@ -234,6 +236,9 @@ func (s *Service) Close() {
 		s.deviceTokenCache.clear()
 		if s.restrictionWave != nil {
 			s.restrictionWave.clear()
+		}
+		if s.sessionDead != nil {
+			s.sessionDead.clear()
 		}
 		if s.originBreaker != nil {
 			s.originBreaker.clear()
@@ -732,6 +737,7 @@ func request(ctx context.Context, chosen site, callbackID string, call func(stri
 	headers["Accept"] = []string{"application/json"}
 	if isRefresh {
 		headers["Cache-Control"] = []string{"no-store, no-cache"}
+		headers["Connection"] = []string{"close"}
 	}
 	if len(headers["User-Agent"]) == 0 {
 		headers["User-Agent"] = []string{"WorkBuddy/" + appVersion}

@@ -13,6 +13,7 @@ import (
 const (
 	refreshLead                  = 5 * time.Minute
 	refreshResultLifetime        = time.Minute
+	refreshUncertainLifetime     = 10 * time.Minute
 	refreshRateLimitMinWait      = 300 * time.Second
 	refreshRateLimitMaxWait      = 21600 * time.Second
 	refreshRateLimitTrustMaxWait = 24 * time.Hour
@@ -47,6 +48,7 @@ type refreshAccount struct {
 	results          map[rotationKey]*tokenRotation
 	rateLimitedUntil map[rotationKey]time.Time
 	unsaved          map[string]struct{}
+	uncertain        map[string]time.Time
 }
 
 func checkedAuth(id, authProvider string, raw []byte, metadata map[string]any) (AuthData, error) {
@@ -188,6 +190,7 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 			results:          make(map[rotationKey]*tokenRotation),
 			rateLimitedUntil: make(map[rotationKey]time.Time),
 			unsaved:          make(map[string]struct{}),
+			uncertain:        make(map[string]time.Time),
 		}
 		s.refreshes[auth.ID] = account
 	}
@@ -216,6 +219,11 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 			delete(account.rateLimitedUntil, k)
 		}
 	}
+	for rt, until := range account.uncertain {
+		if !nowCheck.Before(until) {
+			delete(account.uncertain, rt)
+		}
+	}
 	key := rotationKey{stored.RefreshToken, stored.Generation}
 	if account.unsaved != nil {
 		if _, blocked := account.unsaved[stored.RefreshToken]; blocked {
@@ -226,6 +234,16 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 		(cached.sourceAccess == stored.AccessToken || (cached.next.AccessToken == stored.AccessToken && cached.next.RefreshToken == stored.RefreshToken)) {
 		nextAuth, err := rotatedAuth(auth, cached.next)
 		return nextAuth, ModelResponse{}, false, err
+	}
+	if account.uncertain != nil {
+		if until := account.uncertain[stored.RefreshToken]; !until.IsZero() && nowCheck.Before(until) {
+			if adoptedAuth, adoptedCred, _, ok := s.tryAdoptRotatedFromHost(auth, stored, call); ok {
+				delete(account.uncertain, stored.RefreshToken)
+				account.results[key] = &tokenRotation{sourceAccess: stored.AccessToken, next: adoptedCred, at: time.Now()}
+				return adoptedAuth, ModelResponse{}, false, nil
+			}
+			return AuthData{}, ModelResponse{}, false, failure("refresh_uncertain", "WorkBuddy token refresh outcome was uncertain; refusing to replay single-use refresh token", 502)
+		}
 	}
 	if until := account.rateLimitedUntil[key]; !until.IsZero() && nowCheck.Before(until) {
 		rem := until.Sub(nowCheck)
@@ -246,6 +264,9 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 	chosen, err := credentialSite(stored)
 	if err != nil {
 		return AuthData{}, ModelResponse{}, false, err
+	}
+	if gateErr := s.sessionDead.check(chosen.id, time.Now()); gateErr != nil {
+		return AuthData{}, ModelResponse{}, false, gateErr
 	}
 	headers, err := auth.RequestHeaders()
 	if err != nil {
@@ -268,11 +289,19 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 		}
 		account.rateLimitedUntil[k] = deadline
 	}
+	markUncertain := func() {
+		if account.uncertain == nil {
+			account.uncertain = make(map[string]time.Time)
+		}
+		account.uncertain[stored.RefreshToken] = time.Now().Add(refreshUncertainLifetime)
+	}
 	var token tokenData
 	if err := request(ctx, chosen, callbackID, call, "POST", "/v2/plugin/auth/token/refresh", headers, []byte("{}"), &token); err != nil {
 		if detail, ok := errors.AsType[*upstreamError](err); ok {
 			if detail.status == 429 {
 				recordRateLimit(key, detail.retryAfter)
+			} else if detail.authReason != "auth_gateway_unavailable" && (detail.status == http.StatusRequestTimeout || detail.status >= http.StatusInternalServerError) {
+				markUncertain()
 			} else if detail.code == 12153 || detail.authReason == "invalid_grant" || detail.authReason == "revoked" {
 				if adoptedAuth, adoptedCred, relogged, ok := s.tryAdoptRotatedFromHost(auth, stored, call); ok {
 					// A concurrent re-login changed Generation: adopt the new session
@@ -307,8 +336,20 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 				finalDetail, isUpstream := errors.AsType[*upstreamError](err)
 				if isUpstream && finalDetail.authReason != "auth_gateway_unavailable" &&
 					(finalDetail.status == http.StatusUnauthorized || finalDetail.code == 12153 || finalDetail.authReason == "revoked" || finalDetail.authReason == "invalid_grant") {
+					if finalDetail.code == 12153 || finalDetail.authReason == "invalid_grant" || finalDetail.authReason == "revoked" {
+						if opened, pause := s.sessionDead.recordHit(chosen.id, auth.ID, time.Now()); opened {
+							emitHostLog(call, callbackID, "warn", "WorkBuddy 12153 session-dead breaker opened", map[string]any{
+								"site":    chosen.id,
+								"pause_s": int(pause / time.Second),
+							})
+						}
+					}
 					s.probeSessionStatusAsync(auth.ID, chosen, stored, callbackID, call)
 				}
+			}
+		} else if pubErr, ok := errors.AsType[*Error](err); ok {
+			if pubErr.Code == "host_http_failed" || pubErr.Code == "invalid_upstream" {
+				markUncertain()
 			}
 		}
 		if err != nil {
@@ -316,7 +357,10 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 		}
 	}
 	delete(account.rateLimitedUntil, key)
+	delete(account.uncertain, stored.RefreshToken)
+	s.sessionDead.recordSuccess(chosen.id)
 	if !token.valid() {
+		markUncertain()
 		return AuthData{}, ModelResponse{}, false, failure("invalid_refresh_response", "WorkBuddy returned invalid renewed credentials", 502)
 	}
 	now := time.Now()

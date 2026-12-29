@@ -10,9 +10,21 @@ import (
 	"strings"
 )
 
+const maxToolCallIDLen = 64
+
+// compactLongToolCallID deterministically shortens tool call IDs longer than
+// 64 characters so OpenAI Responses-backed relays never reject them with 400.
+func compactLongToolCallID(id string) string {
+	if len(id) <= maxToolCallIDLen {
+		return id
+	}
+	sum := sha256.Sum256([]byte(id))
+	return "call_" + hex.EncodeToString(sum[:24])
+}
+
 // repairMissingToolCallIDs deterministically synthesizes missing/empty
-// tool_calls[].id values and pairs matching trailing tool messages that lack
-// tool_call_id. Deterministic hashing preserves prompt cache prefixes.
+// tool_calls[].id values, compacts >64-char IDs, and pairs matching trailing
+// tool messages. Deterministic hashing preserves prompt cache prefixes.
 func repairMissingToolCallIDs(messages []chatMessage) error {
 	var pending []string
 	for msgIdx, message := range messages {
@@ -29,6 +41,14 @@ func repairMissingToolCallIDs(messages []chatMessage) error {
 			for callIdx, call := range calls {
 				existing := strings.TrimSpace(compatibilityString(call["id"]))
 				if existing != "" {
+					if compact := compactLongToolCallID(existing); compact != existing {
+						encoded, err := json.Marshal(compact)
+						if err != nil {
+							return failure("invalid_request", "cannot encode compacted tool call ID", 400)
+						}
+						call["id"] = encoded
+						changed = true
+					}
 					continue
 				}
 				var fnName, fnArgs string
@@ -59,7 +79,15 @@ func repairMissingToolCallIDs(messages []chatMessage) error {
 		}
 		if message.role == "tool" {
 			existing := strings.TrimSpace(compatibilityString(message.fields["tool_call_id"]))
-			if existing == "" && len(pending) > 0 {
+			if existing != "" {
+				if compact := compactLongToolCallID(existing); compact != existing {
+					encoded, err := json.Marshal(compact)
+					if err != nil {
+						return failure("invalid_request", "cannot encode compacted tool_call_id", 400)
+					}
+					message.fields["tool_call_id"] = encoded
+				}
+			} else if len(pending) > 0 {
 				synth := pending[0]
 				pending = pending[1:]
 				encoded, err := json.Marshal(synth)

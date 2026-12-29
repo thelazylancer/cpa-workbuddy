@@ -72,6 +72,13 @@ func TestRefreshErrorsPreserveManagerClassificationWithoutPersistence(t *testing
 				}
 				return
 			}
+			if tc.status == 408 || tc.status >= 500 || tc.status == 0 {
+				detail, ok := errors.AsType[*workbuddy.Error](err)
+				if !ok || detail.Code != "refresh_uncertain" || detail.HTTPStatus != 502 || len(h.refreshes) != 1 {
+					t.Fatalf("expected uncertain refresh guard to block blind replay, got err=%v calls=%d", err, len(h.refreshes))
+				}
+				return
+			}
 			if err != nil || result.(workbuddy.RefreshResponse).Auth.Metadata["access_token"] != "access-next" || len(h.refreshes) != 2 {
 				t.Fatalf("plugin cached a failed refresh or retained terminal state: %v", err)
 			}

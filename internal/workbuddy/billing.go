@@ -601,6 +601,7 @@ type summaryPackageDTO struct {
 	CycleTotalCapacity  flexFloat `json:"CycleTotalCapacity"`
 	CycleUsedCapacity   flexFloat `json:"CycleUsedCapacity"`
 	CycleRemainCapacity flexFloat `json:"CycleRemainCapacity"`
+	CycleFrozenCapacity flexFloat `json:"CycleFrozenCapacity"`
 }
 
 type creditGroupDTO struct {
@@ -608,14 +609,28 @@ type creditGroupDTO struct {
 	CycleTotalCapacity  flexFloat `json:"CycleTotalCapacity"`
 	CycleUsedCapacity   flexFloat `json:"CycleUsedCapacity"`
 	CycleRemainCapacity flexFloat `json:"CycleRemainCapacity"`
+	CycleFrozenCapacity flexFloat `json:"CycleFrozenCapacity"`
 }
 
 type resourceSummaryDTO struct {
 	IsPaidUser              bool                `json:"IsPaidUser"`
 	SubscriptionPackageCode string              `json:"SubscriptionPackageCode"`
 	SubscriptionPackageName string              `json:"SubscriptionPackageName"`
+	TotalCredits            *flexFloat          `json:"TotalCredits"`
 	Packages                []summaryPackageDTO `json:"Packages"`
 	CreditGroups            []creditGroupDTO    `json:"CreditGroups"`
+}
+
+// effectiveCycleUsed avoids double-counting CycleFrozenCapacity when remain
+// already reflects the frozen portion (total - used - remain ≈ frozen).
+func effectiveCycleUsed(total, used, remain, frozen float64) float64 {
+	if frozen <= 0 || total <= 0 {
+		return used
+	}
+	if math.Abs((total-used-remain)-frozen) < 0.01 {
+		return math.Max(0, total-remain)
+	}
+	return math.Min(total, used+frozen)
 }
 
 type slicePeriodDetailDTO struct {
@@ -799,18 +814,19 @@ func buildPersonalQuotaSnapshot(rec hostAuthRecord, sum resourceSummaryDTO, pack
 	hasPlanGroup := false
 	hasExtraGroup := false
 	for _, g := range sum.CreditGroups {
-		if g.CycleTotalCapacity <= 0 && g.CycleUsedCapacity <= 0 && g.CycleRemainCapacity <= 0 {
+		if g.CycleTotalCapacity <= 0 && g.CycleUsedCapacity <= 0 && g.CycleRemainCapacity <= 0 && g.CycleFrozenCapacity <= 0 {
 			continue
 		}
 		hasGroups = true
+		effUsed := effectiveCycleUsed(float64(g.CycleTotalCapacity), float64(g.CycleUsedCapacity), float64(g.CycleRemainCapacity), float64(g.CycleFrozenCapacity))
 		if g.Kind == "plan_base" {
 			hasPlanGroup = true
 			planTotal += float64(g.CycleTotalCapacity)
-			planUsed += float64(g.CycleUsedCapacity)
+			planUsed += effUsed
 		} else {
 			hasExtraGroup = true
 			extraTotal += float64(g.CycleTotalCapacity)
-			extraUsed += float64(g.CycleUsedCapacity)
+			extraUsed += effUsed
 		}
 	}
 
@@ -822,15 +838,16 @@ func buildPersonalQuotaSnapshot(rec hostAuthRecord, sum resourceSummaryDTO, pack
 		}
 		if p.CycleTotalCapacity > 0 {
 			isPlan := isPlanCode(p.PackageCode)
+			effUsed := effectiveCycleUsed(float64(p.CycleTotalCapacity), float64(p.CycleUsedCapacity), float64(p.CycleRemainCapacity), float64(p.CycleFrozenCapacity))
 			if isPlan && (!hasGroups || !hasPlanGroup) {
 				planTotal += float64(p.CycleTotalCapacity)
-				planUsed += float64(p.CycleUsedCapacity)
+				planUsed += effUsed
 				if p.PackageCode != "" {
 					summedCodes[p.PackageCode] = true
 				}
 			} else if !isPlan && (!hasGroups || !hasExtraGroup) {
 				extraTotal += float64(p.CycleTotalCapacity)
-				extraUsed += float64(p.CycleUsedCapacity)
+				extraUsed += effUsed
 				if p.PackageCode != "" {
 					summedCodes[p.PackageCode] = true
 				}
@@ -858,7 +875,7 @@ func buildPersonalQuotaSnapshot(rec hostAuthRecord, sum resourceSummaryDTO, pack
 		}
 
 		var pTotal, pRemain float64
-		if isSlice && len(p.SlicePeriodUsageDetails) > 0 {
+		if isSlice && len(p.SlicePeriodUsageDetails) == 1 {
 			pTotal = float64(p.SlicePeriodUsageDetails[0].SlicePeriodCapacitySizePrecise)
 			pRemain = math.Min(pTotal, float64(p.SlicePeriodUsageDetails[0].SlicePeriodCapacityRemainPrecise))
 		} else {
