@@ -160,8 +160,8 @@ func TestV032Checkin10001EnterpriseUnlimitedAndPointFilter(t *testing.T) {
 		},
 	}
 	pkgs := []resourcePackageDTO{
-		{PackageCode: "POINT_PKG", OriginUnit: "points", CycleCapacitySizePrecise: 9999, CycleCapacityRemainPrec: 9999, CycleEndTime: "2027-01-10 00:00:00"},
-		{PackageCode: "TCACA_code_053_E7ena9i4Ov", CapacityUnit: "credit", CycleCapacitySizePrecise: 100, CycleCapacityRemainPrec: 80, CycleEndTime: "2026-12-30 23:59:59"},
+		{PackageCode: "POINT_PKG", OriginUnit: "points", CycleCapacitySizePrecise: 9999, CycleCapacityRemainPrec: 9999, CycleEndTime: json.RawMessage(`"2027-01-10 00:00:00"`)},
+		{PackageCode: "TCACA_code_053_E7ena9i4Ov", CapacityUnit: "credit", CycleCapacitySizePrecise: 100, CycleCapacityRemainPrec: 80, CycleEndTime: json.RawMessage(`"2026-12-30 23:59:59"`)},
 	}
 	snap := buildPersonalQuotaSnapshot(recIntl, sum, pkgs, now)
 	if snap.Total != 100 || snap.Remaining != 80 {

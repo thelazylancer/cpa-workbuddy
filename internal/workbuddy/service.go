@@ -786,15 +786,15 @@ func request(ctx context.Context, chosen site, callbackID string, call func(stri
 	if isAuthGatewayUnavailable(status, envelope.Result.Headers, envelope.Result.Body) {
 		return &upstreamError{status: status, authReason: "auth_gateway_unavailable"}
 	}
-	authReason := authenticationReason(status, envelope.Result.Headers, envelope.Result.Body)
-	if status == 401 || status >= 500 || authReason != "" {
-		return &upstreamError{status: status, invalidToken: authReason == "invalid_token", authReason: authReason}
-	}
 	if status == 408 || status == 429 {
 		return &upstreamError{
 			status:     status,
 			retryAfter: safeRetryAfter(chatHeader(envelope.Result.Headers, "Retry-After")),
 		}
+	}
+	authReason := authenticationReason(status, envelope.Result.Headers, envelope.Result.Body)
+	if status == 401 || status >= 500 || authReason != "" {
+		return &upstreamError{status: status, invalidToken: authReason == "invalid_token", authReason: authReason}
 	}
 	if json.Unmarshal(envelope.Result.Body, &data) != nil {
 		return failure("invalid_upstream", "WorkBuddy returned an invalid response", 502)

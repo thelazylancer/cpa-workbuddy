@@ -87,6 +87,9 @@ func authenticationReason(status int, headers map[string][]string, body []byte) 
 	if status < 400 || status >= 500 {
 		return ""
 	}
+	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusRequestTimeout {
+		return ""
+	}
 	if bearerErr := bearerErrorFromHeaders(headers); bearerErr != "" {
 		switch bearerErr {
 		case "revoked":

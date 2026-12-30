@@ -233,13 +233,16 @@ func chatCorrectionSignals(status int, body []byte) (refused, afterTools bool) {
 	return refused, afterTools
 }
 
+var rateExceededRE = regexp.MustCompile(`(?i)\brate (?:is |was |has been )?exceeded\b|\bexceed(?:ed|s|ing)? (?:the |your )?(?:\w+ ){0,2}rate\b`)
+
 func is11140RateLimitOnly(text string) bool {
 	hasRateLimit := strings.Contains(text, "rate limit") ||
 		strings.Contains(text, "too many requests") ||
 		strings.Contains(text, "throttl") ||
 		strings.Contains(text, "频率") ||
 		strings.Contains(text, "限流") ||
-		strings.Contains(text, "请求过于频繁")
+		strings.Contains(text, "请求过于频繁") ||
+		rateExceededRE.MatchString(text)
 	if !hasRateLimit {
 		return false
 	}
@@ -360,8 +363,8 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 		message += " (http " + strconv.Itoa(status) + ", empty body)"
 	}
 	var modelResetAt time.Time
-	retryAfter := safeRetryAfter(chatHeader(headers, "Retry-After"))
-	if retryAfter == "" && upstream.retryAfter != "" {
+	retryAfter, headerOverDay := parseRetryAfterHeader(headers)
+	if (retryAfter == "" || headerOverDay) && upstream.retryAfter != "" {
 		retryAfter = upstream.retryAfter
 	}
 	if code == "account_restricted" && retryAfter == "" {
@@ -387,6 +390,29 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 		NoRetry:          upstream.noRetry,
 		modelResetAt:     modelResetAt,
 	}
+}
+
+func parseRetryAfterHeader(headers map[string][]string) (val string, overDay bool) {
+	if raw := safeRetryAfter(chatHeader(headers, "Retry-After")); raw != "" {
+		if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return raw, secs > 86400
+		}
+		if when, err := http.ParseTime(raw); err == nil {
+			return raw, time.Until(when) > 24*time.Hour
+		}
+		return raw, false
+	}
+	for _, name := range [...]string{"Retry-After-Ms", "X-Retry-After-Ms"} {
+		raw := strings.TrimSpace(chatHeader(headers, name))
+		if raw == "" || !safeValue(raw) {
+			continue
+		}
+		if ms, err := strconv.ParseInt(raw, 10, 64); err == nil && ms > 0 {
+			secs := (ms + 999) / 1000
+			return strconv.FormatInt(secs, 10), secs > 86400
+		}
+	}
+	return "", false
 }
 
 func safeRetryAfter(value string) string {

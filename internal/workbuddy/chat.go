@@ -443,7 +443,7 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 
 		read := func() ([]byte, bool, error) { return lease.read(ctx) }
 		if firstEventTimeout > 0 {
-			replayRead, preErr := prebufferFirstEvent(ctx, lease, firstEventTimeout, prepared.messages)
+			replayRead, preErr := prebufferFirstEvent(ctx, lease, firstEventTimeout, prepared.messages, opened.Headers)
 			if preErr != nil {
 				closeErr := cleanup()
 				if closeErr != nil {

@@ -102,14 +102,14 @@ func refreshFailure(err error) error {
 		if detail.authReason == "auth_gateway_unavailable" {
 			return failure("auth_gateway_unavailable", "WorkBuddy authentication gateway is temporarily unavailable", 503)
 		}
+		if detail.status == http.StatusRequestTimeout {
+			return failure("refresh_timeout", "WorkBuddy token refresh timed out", 504)
+		}
 		if detail.authReason == "invalid_grant" || detail.authReason == "revoked" {
 			return failure("invalid_grant", "WorkBuddy refused the refresh grant; sign in again", 401)
 		}
 		if detail.status == 401 || detail.code == 11001 || detail.code == 12153 {
 			return failure("refresh_rejected", "WorkBuddy refused the refresh token; sign in again", 401)
-		}
-		if detail.status == 408 {
-			return failure("refresh_timeout", "WorkBuddy token refresh timed out", 504)
 		}
 		if detail.status == 429 {
 			errOut := &Error{

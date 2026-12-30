@@ -645,9 +645,9 @@ type resourcePackageDTO struct {
 	OriginUnit               string                 `json:"OriginUnit"`
 	CapacityType             json.RawMessage        `json:"CapacityType"`
 	DeductionEndTime         json.RawMessage        `json:"DeductionEndTime"`
-	ExpiredTime              string                 `json:"ExpiredTime"`
+	ExpiredTime              json.RawMessage        `json:"ExpiredTime"`
 	CycleStartTime           string                 `json:"CycleStartTime"`
-	CycleEndTime             string                 `json:"CycleEndTime"`
+	CycleEndTime             json.RawMessage        `json:"CycleEndTime"`
 	CycleCapacitySizePrecise flexFloat              `json:"CycleCapacitySizePrecise"`
 	CycleCapacityRemain      flexFloat              `json:"CycleCapacityRemain"`
 	CycleCapacityRemainPrec  flexFloat              `json:"CycleCapacityRemainPrecise"`
@@ -726,6 +726,7 @@ func fetchDetailPackages(ctx context.Context, rec hostAuthRecord, callbackID str
 
 	var out []resourcePackageDTO
 	for _, q := range queries {
+		queryCount := 0
 		for page := 1; page <= 10; page++ {
 			payload, err := json.Marshal(q.body(page))
 			if err != nil {
@@ -733,13 +734,15 @@ func fetchDetailPackages(ctx context.Context, rec hostAuthRecord, callbackID str
 			}
 			var pageResp struct {
 				Accounts   []resourcePackageDTO `json:"Accounts"`
-				TotalCount int                  `json:"TotalCount"`
+				TotalCount json.RawMessage      `json:"TotalCount"`
 			}
 			if _, err := callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodPost, q.path, payload, &pageResp); err != nil {
 				return out, err
 			}
 			out = append(out, pageResp.Accounts...)
-			if len(pageResp.Accounts) < 200 || (pageResp.TotalCount > 0 && len(out) >= pageResp.TotalCount) {
+			queryCount += len(pageResp.Accounts)
+			totalCount := parseFlexInt(pageResp.TotalCount)
+			if len(pageResp.Accounts) < 200 || (totalCount > 0 && queryCount >= totalCount) {
 				break
 			}
 		}
@@ -905,11 +908,11 @@ func buildPersonalQuotaSnapshot(rec hostAuthRecord, sum resourceSummaryDTO, pack
 		}
 
 		if sum.SubscriptionPackageCode != "" && p.PackageCode == sum.SubscriptionPackageCode {
-			if cycleEnd, ok := parseBeijingTime(p.CycleEndTime); ok && cycleEnd.After(now) {
+			if cycleEnd, ok := parseFlexiblePackageTime(p.CycleEndTime); ok && cycleEnd.After(now) {
 				resetsAt = cycleEnd.UTC().Format(time.RFC3339)
 			}
 		} else if sum.SubscriptionPackageCode == "" && resetsAt == "" && isSlice {
-			if cycleEnd, ok := parseBeijingTime(p.CycleEndTime); ok && cycleEnd.After(now) {
+			if cycleEnd, ok := parseFlexiblePackageTime(p.CycleEndTime); ok && cycleEnd.After(now) {
 				resetsAt = cycleEnd.UTC().Format(time.RFC3339)
 			}
 		}
@@ -934,7 +937,7 @@ func buildPersonalQuotaSnapshot(rec hostAuthRecord, sum resourceSummaryDTO, pack
 			if !endTime.IsZero() {
 				info.ExpiresAt = endTime.UTC().Format(time.RFC3339)
 			}
-			if cycleEnd, ok := parseBeijingTime(p.CycleEndTime); ok {
+			if cycleEnd, ok := parseFlexiblePackageTime(p.CycleEndTime); ok {
 				info.CycleEndsAt = cycleEnd.UTC().Format(time.RFC3339)
 			}
 			packageInfos = append(packageInfos, info)
@@ -1365,7 +1368,7 @@ func (s *Service) executeCheckin(ctx context.Context, callbackID string, call fu
 			return res, rec
 		}
 
-		transient := apiErr.status >= 500 || apiErr.code == 10000
+		transient := apiErr.status >= 500 || apiErr.status == http.StatusTooManyRequests || apiErr.code == 10000
 		if transient && attempt+1 < maxAttempts {
 			if sleepCtx(ctx, checkinRetryDelay(attempt)) != nil {
 				res.Outcome = "failed"
@@ -1564,12 +1567,36 @@ func callWorkBuddyAPIWithHeaders(ctx context.Context, rec hostAuthRecord, callba
 
 	status := envelope.Result.StatusCode
 	rawBody := bytes.TrimSpace(envelope.Result.Body)
+	if age := strings.TrimSpace(chatHeader(envelope.Result.Headers, "Age")); age != "" && age != "0" {
+		return nil, &apiCallError{
+			status:     http.StatusBadGateway,
+			unreadable: true,
+			message:    "WorkBuddy returned a cached API response",
+		}
+	}
 	if isAuthGatewayUnavailable(status, envelope.Result.Headers, rawBody) {
 		return nil, &apiCallError{
 			status:             status,
 			unreadable:         true,
 			gatewayUnavailable: true,
 			message:            fmt.Sprintf("auth gateway unavailable (%d)", status),
+		}
+	}
+	if status == http.StatusRequestTimeout || status == http.StatusNotFound || status == http.StatusMethodNotAllowed || (status >= 300 && status < 400) {
+		return nil, &apiCallError{
+			status:     status,
+			message:    fmt.Sprintf("WorkBuddy upstream HTTP %d", status),
+			retryAfter: safeRetryAfter(chatHeader(envelope.Result.Headers, "Retry-After")),
+		}
+	}
+	if status != http.StatusTooManyRequests {
+		if throttled, tCode, retryAfter := detectRefreshThrottle(status, envelope.Result.Headers, rawBody); throttled {
+			return nil, &apiCallError{
+				status:     http.StatusTooManyRequests,
+				code:       tCode,
+				message:    fmt.Sprintf("WorkBuddy upstream rate limited (%d)", status),
+				retryAfter: retryAfter,
+			}
 		}
 	}
 	authReason := authenticationReason(status, envelope.Result.Headers, rawBody)
@@ -1701,19 +1728,69 @@ func parseBeijingTime(value string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+func parseFlexInt(raw json.RawMessage) int {
+	trimmed := strings.Trim(strings.TrimSpace(string(raw)), `"`)
+	if trimmed == "" || trimmed == "null" {
+		return 0
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+var minValidPackageTime = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func parseFlexiblePackageTime(raw json.RawMessage) (time.Time, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return time.Time{}, false
+	}
+	unquoted := strings.Trim(trimmed, `"`)
+	if unquoted == "" || unquoted == "0" || unquoted == "null" {
+		return time.Time{}, false
+	}
+	if num, err := strconv.ParseInt(unquoted, 10, 64); err == nil {
+		if num <= 0 {
+			return time.Time{}, false
+		}
+		var t time.Time
+		if num >= 1e12 {
+			t = time.UnixMilli(num)
+		} else {
+			t = time.Unix(num, 0)
+		}
+		if t.Before(minValidPackageTime) {
+			return time.Time{}, false
+		}
+		return t, true
+	}
+	if t, ok := parseBeijingTime(unquoted); ok && !t.Before(minValidPackageTime) {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
 func packageEndTime(p resourcePackageDTO) time.Time {
-	rawMs := strings.Trim(strings.TrimSpace(string(p.DeductionEndTime)), `"`)
-	if rawMs != "" && rawMs != "null" {
-		if ms, err := strconv.ParseInt(rawMs, 10, 64); err == nil && ms > 0 {
-			return time.UnixMilli(ms)
-		}
+	resourceEnd, hasResource := parseFlexiblePackageTime(p.DeductionEndTime)
+	if !hasResource {
+		resourceEnd, hasResource = parseFlexiblePackageTime(p.ExpiredTime)
 	}
-	for _, candidate := range []string{p.ExpiredTime, p.CycleEndTime} {
-		if t, ok := parseBeijingTime(candidate); ok {
-			return t
+	cycleEnd, hasCycle := parseFlexiblePackageTime(p.CycleEndTime)
+	switch {
+	case hasResource && hasCycle:
+		if cycleEnd.Before(resourceEnd) {
+			return cycleEnd
 		}
+		return resourceEnd
+	case hasCycle:
+		return cycleEnd
+	case hasResource:
+		return resourceEnd
+	default:
+		return time.Time{}
 	}
-	return time.Time{}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

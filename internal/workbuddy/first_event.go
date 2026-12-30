@@ -26,7 +26,11 @@ type prebufferChunk struct {
 // continuing from lease.read(ctx). Nothing is committed downstream until this
 // function returns nil, allowing seamless per-account fallback or CPA failover
 // on 200-then-error, empty streams, and hung first-token responses.
-func prebufferFirstEvent(ctx context.Context, lease *chatLease, timeout time.Duration, messages bool) (func() ([]byte, bool, error), *Error) {
+func prebufferFirstEvent(ctx context.Context, lease *chatLease, timeout time.Duration, messages bool, respHeaders ...map[string][]string) (func() ([]byte, bool, error), *Error) {
+	var headers map[string][]string
+	if len(respHeaders) > 0 {
+		headers = respHeaders[0]
+	}
 	var (
 		mu        sync.Mutex
 		committed bool
@@ -94,7 +98,7 @@ func prebufferFirstEvent(ctx context.Context, lease *chatLease, timeout time.Dur
 			return false, nil
 		}
 		if event.name == "error" {
-			streamErr = classifyStreamErrorPayload(event.data)
+			streamErr = classifyStreamErrorPayloadWithHeaders(event.data, headers)
 			return true, streamErr
 		}
 		parts := splitSSEJSONObjects(event.data)
@@ -117,7 +121,7 @@ func prebufferFirstEvent(ctx context.Context, lease *chatLease, timeout time.Dur
 					}
 				}
 			}
-			if isEffectiveSSEEvent(part, messages, &streamErr) {
+			if isEffectiveSSEEventWithHeaders(part, messages, headers, &streamErr) {
 				found = true
 				return true, nil
 			}
@@ -199,6 +203,10 @@ func prebufferFirstEvent(ctx context.Context, lease *chatLease, timeout time.Dur
 }
 
 func classifyStreamErrorPayload(data []byte) *Error {
+	return classifyStreamErrorPayloadWithHeaders(data, nil)
+}
+
+func classifyStreamErrorPayloadWithHeaders(data []byte, headers map[string][]string) *Error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
 		detail := readUpstreamFailure(trimmed)
@@ -208,10 +216,10 @@ func classifyStreamErrorPayload(data []byte) *Error {
 			status = http.StatusForbidden
 		case detail.has("14018"):
 			status = http.StatusBadRequest
-		case detail.has("6004"), detail.has("14003"):
+		case detail.has("429"), detail.has("6004"), detail.has("6020"), detail.has("6021"), detail.has("6022"), detail.has("6023"), detail.has("14003"), detail.has("14024"):
 			status = http.StatusTooManyRequests
 		}
-		wbErr := chatHTTPFailure(status, nil, trimmed)
+		wbErr := chatHTTPFailure(status, headers, trimmed)
 		if wbErr.Code == "upstream_http_failed" {
 			wbErr.Code = "upstream_stream_error"
 		}
@@ -220,7 +228,27 @@ func classifyStreamErrorPayload(data []byte) *Error {
 	return failure("upstream_stream_error", "WorkBuddy response stream failed", http.StatusBadGateway)
 }
 
+func isMixedSuccessChunk(chunk map[string]json.RawMessage) bool {
+	if rawOK, ok := chunk["success"]; ok {
+		var success bool
+		if json.Unmarshal(rawOK, &success) == nil && success {
+			return true
+		}
+	}
+	if rawChoices, ok := chunk["choices"]; ok {
+		var choices []json.RawMessage
+		if json.Unmarshal(rawChoices, &choices) == nil && len(choices) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func isEffectiveSSEEvent(data []byte, messages bool, errOut **Error) bool {
+	return isEffectiveSSEEventWithHeaders(data, messages, nil, errOut)
+}
+
+func isEffectiveSSEEventWithHeaders(data []byte, messages bool, headers map[string][]string, errOut **Error) bool {
 	payload := bytes.TrimSpace(data)
 	if len(payload) == 0 {
 		return false
@@ -232,8 +260,8 @@ func isEffectiveSSEEvent(data []byte, messages bool, errOut **Error) bool {
 	if json.Unmarshal(payload, &chunk) != nil || chunk == nil {
 		return false
 	}
-	if chatHasJSONValue(chunk["error"]) || chatHasErrorCode(chunk["code"]) {
-		*errOut = classifyStreamErrorPayload(payload)
+	if chatHasJSONValue(chunk["error"]) || (chatHasErrorCode(chunk["code"]) && !isMixedSuccessChunk(chunk)) {
+		*errOut = classifyStreamErrorPayloadWithHeaders(payload, headers)
 		return false
 	}
 	if messages {
@@ -242,7 +270,7 @@ func isEffectiveSSEEvent(data []byte, messages bool, errOut **Error) bool {
 			return false
 		}
 		if kind == "error" {
-			*errOut = classifyStreamErrorPayload(payload)
+			*errOut = classifyStreamErrorPayloadWithHeaders(payload, headers)
 			return false
 		}
 		switch kind {
