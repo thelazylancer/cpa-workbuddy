@@ -93,7 +93,7 @@ func TestChatRequestUsesCredentialSiteAndResolvedModel(t *testing.T) {
 	for _, tc := range []struct {
 		site, model, upstreamModel, endpoint, agent, ideType, ideVersion, agentRuntime, stainlessVersion string
 	}{
-		{"workbuddy", "wb/glm-5.3", "glm-5.3", "https://copilot.tencent.com/v2/chat/completions", "CLI/2.192.0 CodeBuddy/2.192.0", "CLI", "2.192.0", "other", "v24.21.0"},
+		{"workbuddy", "wb/glm-5.3", "glm-5.3", "https://copilot.tencent.com/v2/chat/completions", "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0", "WorkBuddy", "5.13.2", "local-agent", "v22.21.1"},
 		{"workbuddy-ai", "wb-ai/custom-organization/deployed-model-2026", "custom-organization/deployed-model-2026", "https://www.workbuddy.ai/v2/chat/completions", "WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0", "WorkBuddy", "5.13.4", "local-agent", "v22.21.1"},
 		{"workbuddy-ai", "wb-ai/claude-sonnet-4", "claude-sonnet-4", "https://www.workbuddy.ai/v2/chat/completions", "WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0", "WorkBuddy", "5.13.4", "local-agent", "v22.21.1"},
 	} {
@@ -123,9 +123,6 @@ func TestChatRequestUsesCredentialSiteAndResolvedModel(t *testing.T) {
 				}
 			}
 			osName, arch := "MacOS", "arm64"
-			if tc.site == "workbuddy" {
-				osName, arch = "Linux", "x64"
-			}
 			if sent.Headers["X-Stainless-OS"][0] != osName || sent.Headers["X-Stainless-Arch"][0] != arch {
 				t.Errorf("SDK runtime attribution got %s/%s, want %s/%s", sent.Headers["X-Stainless-OS"][0], sent.Headers["X-Stainless-Arch"][0], osName, arch)
 			}

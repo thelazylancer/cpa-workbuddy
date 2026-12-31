@@ -3780,12 +3780,12 @@
               <div class="field-row">
                 <div class="field-copy">
                   <label class="field-title" for="cfgCNOutboundProfile">国内站出站身份</label>
-                  <span class="field-hint">linux_cli 使用 CLI/2.192.0 身份（豁免 TuringShieldSDK，无需 X-Device-Token）</span>
+                  <span class="field-hint">desktop 与登录/心跳保持一致（WorkBuddy 5.13.x，默认）；linux_cli 使用 CLI/2.192.0 身份</span>
                 </div>
                 <div class="field-control">
                   <select id="cfgCNOutboundProfile" class="cp-input" onchange="onConfigFormInput()">
-                    <option value="linux_cli">linux_cli (CLI/2.192.0, 默认)</option>
-                    <option value="desktop">desktop (WorkBuddy 5.13.x)</option>
+                    <option value="desktop">desktop (WorkBuddy 5.13.x, 默认)</option>
+                    <option value="linux_cli">linux_cli (CLI/2.192.0)</option>
                   </select>
                 </div>
               </div>
@@ -5984,7 +5984,7 @@
         stream_resume_enabled: cfg.stream_resume_enabled === true,
         client_app_version: typeof cfg.client_app_version === "string" ? cfg.client_app_version : "",
         client_cli_version: typeof cfg.client_cli_version === "string" ? cfg.client_cli_version : "",
-        cn_outbound_profile: cfg.cn_outbound_profile === "desktop" ? "desktop" : "linux_cli",
+        cn_outbound_profile: cfg.cn_outbound_profile === "linux_cli" ? "linux_cli" : "desktop",
         device_token: typeof cfg.device_token === "string" ? cfg.device_token : "",
         device_token_path: typeof cfg.device_token_path === "string" ? cfg.device_token_path : "",
         device_token_intl: cfg.device_token_intl === true,

@@ -136,6 +136,26 @@ func TestCNLinuxCLIProfileAndDeviceTokenResolution(t *testing.T) {
 		t.Fatalf("u3 leaked token = %q", got)
 	}
 
+	// Default empty cn_outbound_profile uses desktop identity matching login/heartbeat.
+	defaultSvc := New()
+	defer defaultSvc.Close()
+	if got := defaultSvc.effectiveCNOutboundProfile(); got != CNOutboundProfileDesktop {
+		t.Fatalf("default effectiveCNOutboundProfile = %q, want %q", got, CNOutboundProfileDesktop)
+	}
+	defaultAuth := makeTestCred(t, "workbuddy", "u-default", "")
+	defaultPrep, err := defaultSvc.prepareChat(executorRequest{
+		AuthID: defaultAuth.ID, AuthProvider: provider, Model: "wb/glm-5.3",
+		Format: "openai", SourceFormat: "openai",
+		StorageJSON: defaultAuth.StorageJSON,
+		Payload:     []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultPrep.request.Headers["X-Client-Platform"][0] != "macos" || defaultPrep.request.Headers["X-Client-Product"][0] != "WorkBuddy" {
+		t.Fatalf("unexpected default CN headers: %+v", defaultPrep.request.Headers)
+	}
+
 	// CN Linux CLI 2.192.0 mode: strips X-Parent-Request-ID and forwards explicit X-Device-Token.
 	if err := s.Reconfigure([]byte("cn_outbound_profile: linux_cli\ndevice_token: v3:static-cli-token\n")); err != nil {
 		t.Fatal(err)

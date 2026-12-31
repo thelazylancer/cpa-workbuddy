@@ -235,9 +235,9 @@ func ConfigFields() []ConfigField {
 		{
 			Name:        "cn_outbound_profile",
 			Type:        "string",
-			Default:     CNOutboundProfileLinuxCLI,
-			EnumValues:  []string{CNOutboundProfileLinuxCLI, CNOutboundProfileDesktop},
-			Description: "CN chat outbound identity: linux_cli (default, CLI/2.192.0) or desktop (WorkBuddy 5.13.x)",
+			Default:     CNOutboundProfileDesktop,
+			EnumValues:  []string{CNOutboundProfileDesktop, CNOutboundProfileLinuxCLI},
+			Description: "CN chat outbound identity: desktop (default, WorkBuddy 5.13.x matching login/heartbeat) or linux_cli (CLI/2.192.0)",
 		},
 		{
 			Name:        "device_token",
@@ -391,10 +391,10 @@ func (s *Service) Config() PluginConfig {
 }
 
 func (s *Service) effectiveCNOutboundProfile() string {
-	if s.Config().CNOutboundProfile == CNOutboundProfileDesktop {
-		return CNOutboundProfileDesktop
+	if s.Config().CNOutboundProfile == CNOutboundProfileLinuxCLI {
+		return CNOutboundProfileLinuxCLI
 	}
-	return CNOutboundProfileLinuxCLI
+	return CNOutboundProfileDesktop
 }
 
 // DefaultConfigPath returns the standalone JSON config file path.
