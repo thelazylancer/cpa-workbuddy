@@ -79,6 +79,13 @@ func TestRefreshErrorsPreserveManagerClassificationWithoutPersistence(t *testing
 				}
 				return
 			}
+			if tc.code == "invalid_grant" || tc.name == "expired-business-code" {
+				detail, ok := errors.AsType[*workbuddy.Error](err)
+				if !ok || detail.Code != "invalid_grant" || detail.HTTPStatus != 401 || len(h.refreshes) != 1 {
+					t.Fatalf("expected permanent revoked RT block on invalid_grant/revoked, got err=%v calls=%d", err, len(h.refreshes))
+				}
+				return
+			}
 			if err != nil || result.(workbuddy.RefreshResponse).Auth.Metadata["access_token"] != "access-next" || len(h.refreshes) != 2 {
 				t.Fatalf("plugin cached a failed refresh or retained terminal state: %v", err)
 			}

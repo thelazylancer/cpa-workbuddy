@@ -214,7 +214,7 @@ func classifyStreamErrorPayloadWithHeaders(data []byte, headers map[string][]str
 		switch {
 		case detail.has("11140"):
 			status = http.StatusForbidden
-		case detail.has("14018"):
+		case detail.has("14018"), detail.has("11128"), detail.has("11-128"), detail.has("content_blocked"), detail.has("channel_check_rejected"):
 			status = http.StatusBadRequest
 		case detail.has("429"), detail.has("6004"), detail.has("6020"), detail.has("6021"), detail.has("6022"), detail.has("6023"), detail.has("14003"), detail.has("14024"):
 			status = http.StatusTooManyRequests

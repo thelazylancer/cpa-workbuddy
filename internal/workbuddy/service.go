@@ -23,6 +23,8 @@ const (
 	stainlessPackageVersion = "7.39.0"
 	loginWindow             = 5 * time.Minute
 	maxSessions             = 128
+	loginUIDLimit           = 3
+	loginUIDWindow          = 30 * time.Minute
 )
 
 func defaultAppVersionForSite(siteID string) string {
@@ -129,6 +131,8 @@ type Service struct {
 	billingCache         map[string]AccountBillingSnapshot
 	billingFlights       map[string]*billingFlight
 	billingBackoff       map[string]time.Time
+	checkinBlockedUntil  map[string]time.Time
+	loginUIDAttempts     map[string][]time.Time
 	schedMu              sync.Mutex
 	schedStarted         bool
 	schedWake            chan struct{}
@@ -233,6 +237,12 @@ func (s *Service) Close() {
 		s.guardMu.Lock()
 		s.guardFailures = nil
 		s.guardMu.Unlock()
+		s.billingMu.Lock()
+		s.checkinBlockedUntil = nil
+		s.billingMu.Unlock()
+		s.mu.Lock()
+		s.loginUIDAttempts = nil
+		s.mu.Unlock()
 		s.deviceTokenCache.clear()
 		if s.restrictionWave != nil {
 			s.restrictionWave.clear()
@@ -411,10 +421,14 @@ func (s *Service) start(ctx context.Context, req loginRequest, call func(string,
 		"X-No-User-Id":              {"true"},
 		"X-No-Enterprise-Id":        {"true"},
 		"X-No-Department-Info":      {"true"},
-		"X-Device-Id":               {deviceID},
-		"X-Channel-Device-Id":       {deviceID},
-		"X-Device-Name":             {encodeDeviceNameHeader(prof.DeviceName)},
 		"X-Client-Platform-Version": {prof.platformVersion()},
+	}
+	// Only attach device identity headers on /auth/state when session heartbeat
+	// is enabled; otherwise WorkBuddy CN may revoke the grant with 12153.
+	if s.Config().SessionHeartbeatEnabled {
+		headers["X-Device-Id"] = []string{deviceID}
+		headers["X-Channel-Device-Id"] = []string{deviceID}
+		headers["X-Device-Name"] = []string{encodeDeviceNameHeader(prof.DeviceName)}
 	}
 	if tok := s.resolveDeviceTokenForSite(chosen.id, ""); tok != "" {
 		headers["X-Device-Token"] = []string{tok}
@@ -488,6 +502,32 @@ func (s *Service) discard(state string, sess *session) {
 
 func invalidSession() PollResponse {
 	return PollResponse{Status: "error", Message: "login state is unknown, expired, cancelled, or already consumed"}
+}
+
+func (s *Service) allowLoginUID(siteID, uid string, now time.Time) bool {
+	if s == nil || uid == "" {
+		return true
+	}
+	key := siteID + ":" + uid
+	cutoff := now.Add(-loginUIDWindow)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loginUIDAttempts == nil {
+		s.loginUIDAttempts = make(map[string][]time.Time)
+	}
+	kept := s.loginUIDAttempts[key][:0]
+	for _, ts := range s.loginUIDAttempts[key] {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= loginUIDLimit {
+		s.loginUIDAttempts[key] = kept
+		return false
+	}
+	kept = append(kept, now)
+	s.loginUIDAttempts[key] = kept
+	return true
 }
 
 func (s *Service) poll(ctx context.Context, req loginRequest, call func(string, []byte) ([]byte, error)) (any, error) {
@@ -605,6 +645,9 @@ func (s *Service) poll(ctx context.Context, req loginRequest, call func(string, 
 			return PollResponse{Status: "pending", Message: "waiting for browser account selection"}, nil
 		}
 		return PollResponse{Status: "error", Message: "WorkBuddy returned no account identity"}, nil
+	}
+	if !s.allowLoginUID(sess.site.id, who.UID, time.Now()) {
+		return nil, failure("login_rate_limited", "too many sign-in attempts for this account; wait before retrying", 429)
 	}
 	ent, err := enterprise(pollCtx, sess.site, req.HostCallbackID, call, sess.token, who)
 	if err != nil {

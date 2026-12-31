@@ -148,7 +148,7 @@ var channelCheckCodeRE = regexp.MustCompile(`(?i)(?:['"])code\\*['"]\s*:\s*\\*['
 
 func hasChannelCheckCode(body []byte) bool {
 	detail := readUpstreamFailure(body)
-	if detail.has("11128") || detail.has("11-128") {
+	if detail.has("11128") || detail.has("11-128") || detail.has("channel_check_rejected") {
 		return true
 	}
 	return channelCheckCodeRE.Match(body)
@@ -158,12 +158,24 @@ func isConfirmedChannelCheck(status int, body []byte) bool {
 	if status != http.StatusBadRequest {
 		return false
 	}
+	detail := readUpstreamFailure(body)
+	if detail.contentBlocked {
+		return false
+	}
+	if detail.channelCheckConfirmed {
+		return true
+	}
 	if !hasChannelCheckCode(body) {
+		return false
+	}
+	// Non-JSON legacy fallback only when envelope parsing produced no text.
+	if detail.envelopeText != "" {
 		return false
 	}
 	raw := string(body)
 	lower := strings.ToLower(raw)
 	return strings.Contains(raw, "渠道校验") ||
+		strings.Contains(raw, "渠道校驗") ||
 		strings.Contains(lower, "channel verification") ||
 		strings.Contains(lower, "official client") ||
 		strings.Contains(lower, "unapproved channel") ||

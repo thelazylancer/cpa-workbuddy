@@ -86,6 +86,43 @@ func jwtExpiryMilli(token string) int64 {
 	return int64(claims.Exp * 1000)
 }
 
+// jwtUID extracts the user identifier claim from an access token JWT without
+// verifying its signature (used for post-refresh identity consistency checks).
+func jwtUID(token string) string {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims map[string]json.RawMessage
+	if json.Unmarshal(payload, &claims) != nil || claims == nil {
+		return ""
+	}
+	for _, key := range [...]string{"uid", "user_id", "userId"} {
+		raw := claims[key]
+		if len(raw) == 0 {
+			continue
+		}
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				return trimmed
+			}
+			continue
+		}
+		var num json.Number
+		if json.Unmarshal(raw, &num) == nil {
+			if trimmed := strings.TrimSpace(num.String()); trimmed != "" && trimmed != "0" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
 func requestDomain(chosen site, domain string) string {
 	if domain != "" {
 		return domain

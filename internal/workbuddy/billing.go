@@ -117,11 +117,12 @@ type QuotaSnapshot struct {
 	IsPaid          bool               `json:"is_paid"`
 	PlanTotal       float64            `json:"plan_total"`
 	PlanUsed        float64            `json:"plan_used"`
-	PlanRemain      float64            `json:"plan_remain"`
-	ExtraTotal      float64            `json:"extra_total"`
-	ExtraUsed       float64            `json:"extra_used"`
-	ExtraRemain     float64            `json:"extra_remain"`
-	Total           float64            `json:"total"`
+	PlanRemain           float64            `json:"plan_remain"`
+	ExtraTotal           float64            `json:"extra_total"`
+	ExtraUsed            float64            `json:"extra_used"`
+	ExtraRemain          float64            `json:"extra_remain"`
+	ModelExclusiveRemain float64            `json:"model_exclusive_remaining,omitempty"`
+	Total                float64            `json:"total"`
 	Used            float64            `json:"used"`
 	Remaining       float64            `json:"remaining"`
 	ResetsAt        string             `json:"resets_at,omitempty"`
@@ -145,7 +146,70 @@ type DailyActionResult struct {
 	StreakDays    int       `json:"streak_days,omitempty"`
 	Message       string    `json:"message,omitempty"`
 	GrowthSummary string    `json:"growth_summary,omitempty"`
+	SessionKey    string    `json:"-"`
 	PerformedAt   time.Time `json:"performed_at"`
+}
+
+func dailySessionKey(stored credential) string {
+	var exp int64
+	if !stored.ExpiresAt.IsZero() {
+		exp = stored.ExpiresAt.UTC().Unix()
+	}
+	return strings.TrimSpace(stored.Generation) + ":" + strconv.FormatInt(exp, 10)
+}
+
+func nextBeijingDayStart(now time.Time) time.Time {
+	local := now.In(beijingLocation)
+	return time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, beijingLocation).UTC()
+}
+
+func isCheckinSecurityBlocked(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "blocked for security reasons") ||
+		strings.Contains(low, "security reasons") ||
+		strings.Contains(msg, "安全验证") ||
+		strings.Contains(msg, "安全拦截") ||
+		strings.Contains(msg, "风控") ||
+		strings.Contains(msg, "请完成验证")
+}
+
+func (s *Service) isCheckinBlocked(key string, now time.Time) (time.Time, bool) {
+	if s == nil || key == "" {
+		return time.Time{}, false
+	}
+	s.billingMu.RLock()
+	until := s.checkinBlockedUntil[key]
+	s.billingMu.RUnlock()
+	if until.IsZero() || !now.Before(until) {
+		return time.Time{}, false
+	}
+	return until, true
+}
+
+func (s *Service) markCheckinBlocked(key string, until time.Time) {
+	if s == nil || key == "" {
+		return
+	}
+	s.billingMu.Lock()
+	defer s.billingMu.Unlock()
+	if s.checkinBlockedUntil == nil {
+		s.checkinBlockedUntil = make(map[string]time.Time)
+	}
+	if cur := s.checkinBlockedUntil[key]; cur.After(until) {
+		return
+	}
+	s.checkinBlockedUntil[key] = until
+}
+
+func isSessionDeadAPIError(err error) bool {
+	apiErr, ok := err.(*apiCallError)
+	if !ok {
+		return false
+	}
+	return apiErr.code == 12153 || isDeadSessionRefreshMessage(apiErr.message)
 }
 
 // AccountBillingSnapshot caches the latest quota and daily action status for one credential.
@@ -614,6 +678,7 @@ type creditGroupDTO struct {
 
 type resourceSummaryDTO struct {
 	IsPaidUser              bool                `json:"IsPaidUser"`
+	ProTrialStatus          json.RawMessage     `json:"ProTrialStatus,omitempty"`
 	SubscriptionPackageCode string              `json:"SubscriptionPackageCode"`
 	SubscriptionPackageName string              `json:"SubscriptionPackageName"`
 	TotalCredits            *flexFloat          `json:"TotalCredits"`
@@ -812,17 +877,33 @@ func buildPersonalQuotaSnapshot(rec hostAuthRecord, sum resourceSummaryDTO, pack
 		return isIntl && extraAIPackageCodes[code]
 	}
 
-	var planTotal, planUsed, extraTotal, extraUsed float64
+	var planTotal, planUsed, extraTotal, extraUsed, modelExclusiveRemain float64
 	hasGroups := false
 	hasPlanGroup := false
 	hasExtraGroup := false
+	seenKinds := make(map[string]bool, len(sum.CreditGroups))
 	for _, g := range sum.CreditGroups {
+		kind := strings.TrimSpace(g.Kind)
+		if kind != "" {
+			if seenKinds[kind] {
+				continue
+			}
+			seenKinds[kind] = true
+		}
 		if g.CycleTotalCapacity <= 0 && g.CycleUsedCapacity <= 0 && g.CycleRemainCapacity <= 0 && g.CycleFrozenCapacity <= 0 {
 			continue
 		}
-		hasGroups = true
 		effUsed := effectiveCycleUsed(float64(g.CycleTotalCapacity), float64(g.CycleUsedCapacity), float64(g.CycleRemainCapacity), float64(g.CycleFrozenCapacity))
-		if g.Kind == "plan_base" {
+		if kind == "model_exclusive" {
+			rem := float64(g.CycleRemainCapacity)
+			if rem <= 0 && float64(g.CycleTotalCapacity) > effUsed {
+				rem = float64(g.CycleTotalCapacity) - effUsed
+			}
+			modelExclusiveRemain += math.Max(0, rem)
+			continue
+		}
+		hasGroups = true
+		if kind == "plan_base" {
 			hasPlanGroup = true
 			planTotal += float64(g.CycleTotalCapacity)
 			planUsed += effUsed
@@ -982,10 +1063,11 @@ func buildPersonalQuotaSnapshot(rec hostAuthRecord, sum resourceSummaryDTO, pack
 			PlanTotal:       planTotal,
 			PlanUsed:        planUsed,
 			PlanRemain:      planRemain,
-			ExtraTotal:      extraTotal,
-			ExtraUsed:       extraUsed,
-			ExtraRemain:     extraRemain,
-			Total:           total,
+			ExtraTotal:           extraTotal,
+			ExtraUsed:            extraUsed,
+			ExtraRemain:          extraRemain,
+			ModelExclusiveRemain: modelExclusiveRemain,
+			Total:                total,
 			Used:            used,
 			Remaining:       remain,
 			ResetsAt:        resetsAt,
@@ -1007,10 +1089,11 @@ func buildPersonalQuotaSnapshot(rec hostAuthRecord, sum resourceSummaryDTO, pack
 		PlanTotal:   planTotal,
 		PlanUsed:    planUsed,
 		PlanRemain:  planRemain,
-		ExtraTotal:  extraTotal,
-		ExtraUsed:   extraUsed,
-		ExtraRemain: extraRemain,
-		Total:       total,
+		ExtraTotal:           extraTotal,
+		ExtraUsed:            extraUsed,
+		ExtraRemain:          extraRemain,
+		ModelExclusiveRemain: modelExclusiveRemain,
+		Total:                total,
 		Used:        used,
 		Remaining:   remain,
 		ResetsAt:    resetsAt,
@@ -1108,11 +1191,14 @@ func (s *Service) runAccountCheckinRecordWithGrowth(ctx context.Context, callbac
 	defer mu.Unlock()
 
 	res, nextRec := s.executeCheckin(ctx, callbackID, call, rec)
-	if (includeGrowth || s.Config().GrowthTasksEnabled) && res.Outcome != "failed" && !strings.Contains(res.Message, "11140") && nextRec.Stored.EnterpriseID == "" {
+	res.SessionKey = dailySessionKey(nextRec.Stored)
+	sessionDead := strings.Contains(res.Message, "12153")
+	restricted := strings.Contains(res.Message, "11140") || strings.Contains(res.Message, "风控")
+	if (includeGrowth || s.Config().GrowthTasksEnabled) && res.Outcome != "failed" && !restricted && !sessionDead && nextRec.Stored.EnterpriseID == "" {
 		res.GrowthSummary = s.runSafeGrowthTasks(ctx, callbackID, call, nextRec)
 	}
 	s.cacheDailyStatus(accountBillingKey(nextRec.Auth.ID, nextRec.AuthIndex), res)
-	if res.Outcome == "claimed" || res.Outcome == "done" {
+	if !sessionDead && (res.Outcome == "claimed" || res.Outcome == "done") {
 		if snap, _, qErr := s.fetchQuotaWithRefresh(ctx, callbackID, call, nextRec); qErr == nil {
 			s.cacheQuota(accountBillingKey(nextRec.Auth.ID, nextRec.AuthIndex), snap)
 		}
@@ -1166,6 +1252,7 @@ func (s *Service) probeCheckin(ctx context.Context, callbackID string, call func
 		res.Message = "企业账号不参与个人每日签到"
 		return res, rec, nil
 	}
+	res.SessionKey = dailySessionKey(rec.Stored)
 	statusPath := checkinStatusPathForSite(rec.Site.id)
 	var st checkinStatusDTO
 	_, err := s.callWorkBuddyAPIWithDevice(ctx, rec, callbackID, call, http.MethodPost, statusPath, []byte("{}"), &st)
@@ -1176,6 +1263,13 @@ func (s *Service) probeCheckin(ctx context.Context, callbackID string, call func
 		}
 	}
 	if err != nil {
+		if isSessionDeadAPIError(err) {
+			s.sessionDead.recordHit(rec.Site.id, rec.Auth.ID, time.Now())
+			s.probeSessionStatusAsync(rec.Auth.ID, rec.Site, rec.Stored, callbackID, call)
+			res.Outcome = "failed"
+			res.Message = "会话已失效 (12153)，请重新登录"
+			return res, rec, err
+		}
 		if apiErr, ok := err.(*apiCallError); ok && (apiErr.code == 1001 || apiErr.code == 14001 || (apiErr.code == 10001 && isAlreadyCheckedInMessage(apiErr.message))) {
 			res.Outcome = "done"
 			res.Message = "今日已签到"
@@ -1224,10 +1318,28 @@ func (s *Service) executeCheckin(ctx context.Context, callbackID string, call fu
 			PerformedAt: time.Now().UTC(),
 		}, rec
 	}
+	blockKey := accountBillingKey(rec.Auth.ID, rec.AuthIndex)
+	if until, blocked := s.isCheckinBlocked(blockKey, time.Now()); blocked {
+		return DailyActionResult{
+			AuthIndex:   rec.AuthIndex,
+			AuthID:      rec.Auth.ID,
+			Label:       rec.Auth.Label,
+			Site:        rec.Site.id,
+			Kind:        "checkin",
+			Outcome:     "failed",
+			Message:     fmt.Sprintf("签到触发安全风控，已暂停至 %s", until.In(beijingLocation).Format("2006-01-02 15:04 CST")),
+			SessionKey:  dailySessionKey(rec.Stored),
+			PerformedAt: time.Now().UTC(),
+		}, rec
+	}
 	res, rec, err := s.probeCheckin(ctx, callbackID, call, rec)
 	if err != nil {
 		res.Outcome = "failed"
-		res.Message = err.Error()
+		if isSessionDeadAPIError(err) {
+			res.Message = "会话已失效 (12153)，请重新登录"
+		} else {
+			res.Message = err.Error()
+		}
 		res.PerformedAt = time.Now().UTC()
 		return res, rec
 	}
@@ -1275,10 +1387,28 @@ func (s *Service) executeCheckin(ctx context.Context, callbackID string, call fu
 			return res, rec
 		}
 
+		if isSessionDeadAPIError(apiErr) {
+			s.sessionDead.recordHit(rec.Site.id, rec.Auth.ID, time.Now())
+			s.probeSessionStatusAsync(rec.Auth.ID, rec.Site, rec.Stored, callbackID, call)
+			res.Outcome = "failed"
+			res.Message = "会话已失效 (12153)，请重新登录"
+			res.PerformedAt = time.Now().UTC()
+			return res, rec
+		}
+
 		if apiErr.code == 11140 || apiErr.restricted {
 			s.noteSiteRestriction(rec.Site.id, rec.Auth.ID, call, callbackID)
 			res.Outcome = "failed"
 			res.Message = "账号遇到 11140 风控，已停止签到"
+			res.PerformedAt = time.Now().UTC()
+			return res, rec
+		}
+
+		if isCheckinSecurityBlocked(apiErr.message) {
+			until := nextBeijingDayStart(time.Now())
+			s.markCheckinBlocked(blockKey, until)
+			res.Outcome = "failed"
+			res.Message = fmt.Sprintf("签到触发安全风控，已暂停至 %s", until.In(beijingLocation).Format("2006-01-02 15:04 CST"))
 			res.PerformedAt = time.Now().UTC()
 			return res, rec
 		}

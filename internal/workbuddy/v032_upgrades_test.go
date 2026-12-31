@@ -151,7 +151,8 @@ func TestV032Checkin10001EnterpriseUnlimitedAndPointFilter(t *testing.T) {
 	if !extraPackageCodes["TCACA_code_053_E7ena9i4Ov"] {
 		t.Fatal("missing intl checkin bonus package code")
 	}
-	now := time.Date(2026, 12, 28, 12, 0, 0, 0, beijingLocation)
+	now := time.Now().In(beijingLocation)
+	futureExpiry := now.AddDate(0, 0, 2).Format("2006-01-02")
 	recIntl := hostAuthRecord{Site: site{id: "workbuddy-ai"}}
 	sum := resourceSummaryDTO{
 		Packages: []summaryPackageDTO{
@@ -161,13 +162,13 @@ func TestV032Checkin10001EnterpriseUnlimitedAndPointFilter(t *testing.T) {
 	}
 	pkgs := []resourcePackageDTO{
 		{PackageCode: "POINT_PKG", OriginUnit: "points", CycleCapacitySizePrecise: 9999, CycleCapacityRemainPrec: 9999, CycleEndTime: json.RawMessage(`"2027-01-10 00:00:00"`)},
-		{PackageCode: "TCACA_code_053_E7ena9i4Ov", CapacityUnit: "credit", CycleCapacitySizePrecise: 100, CycleCapacityRemainPrec: 80, CycleEndTime: json.RawMessage(`"2026-12-30 23:59:59"`)},
+		{PackageCode: "TCACA_code_053_E7ena9i4Ov", CapacityUnit: "credit", CycleCapacitySizePrecise: 100, CycleCapacityRemainPrec: 80, CycleEndTime: json.RawMessage(`"` + futureExpiry + ` 23:59:59"`)},
 	}
 	snap := buildPersonalQuotaSnapshot(recIntl, sum, pkgs, now)
 	if snap.Total != 100 || snap.Remaining != 80 {
 		t.Fatalf("point package leaked into credit total: %+v", snap)
 	}
-	if len(snap.ExpiryBuckets) != 1 || snap.ExpiryBuckets[0].Date != "2026-12-30" || snap.ExpiryBuckets[0].Remaining != 80 {
+	if len(snap.ExpiryBuckets) != 1 || snap.ExpiryBuckets[0].Date != futureExpiry || snap.ExpiryBuckets[0].Remaining != 80 {
 		t.Fatalf("unexpected expiry buckets: %+v", snap.ExpiryBuckets)
 	}
 

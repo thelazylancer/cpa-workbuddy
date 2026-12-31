@@ -14,6 +14,7 @@ const (
 	refreshLead                  = 5 * time.Minute
 	refreshResultLifetime        = time.Minute
 	refreshUncertainLifetime     = 10 * time.Minute
+	refreshHTTPTimeout           = 30 * time.Second
 	refreshRateLimitMinWait      = 300 * time.Second
 	refreshRateLimitMaxWait      = 21600 * time.Second
 	refreshRateLimitTrustMaxWait = 24 * time.Hour
@@ -48,6 +49,7 @@ type refreshAccount struct {
 	results          map[rotationKey]*tokenRotation
 	rateLimitedUntil map[rotationKey]time.Time
 	unsaved          map[string]struct{}
+	revoked          map[string]struct{}
 	uncertain        map[string]time.Time
 }
 
@@ -190,6 +192,7 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 			results:          make(map[rotationKey]*tokenRotation),
 			rateLimitedUntil: make(map[rotationKey]time.Time),
 			unsaved:          make(map[string]struct{}),
+			revoked:          make(map[string]struct{}),
 			uncertain:        make(map[string]time.Time),
 		}
 		s.refreshes[auth.ID] = account
@@ -228,6 +231,19 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 	if account.unsaved != nil {
 		if _, blocked := account.unsaved[stored.RefreshToken]; blocked {
 			return AuthData{}, ModelResponse{}, false, failure("refresh_rotation_unsaved", "WorkBuddy refresh token rotation was not saved; sign in again", 401)
+		}
+	}
+	if account.revoked != nil {
+		if _, blocked := account.revoked[stored.RefreshToken]; blocked {
+			if adoptedAuth, adoptedCred, relogged, ok := s.tryAdoptRotatedFromHost(auth, stored, call); ok && (relogged || (adoptedCred.RefreshToken != "" && adoptedCred.RefreshToken != stored.RefreshToken)) {
+				delete(account.revoked, stored.RefreshToken)
+				if relogged {
+					s.invalidateBillingCache(auth.ID, accountBillingKey(adoptedAuth.ID, ""))
+				}
+				account.results[key] = &tokenRotation{sourceAccess: stored.AccessToken, next: adoptedCred, at: time.Now()}
+				return adoptedAuth, ModelResponse{}, false, nil
+			}
+			return AuthData{}, ModelResponse{}, false, failure("invalid_grant", "WorkBuddy refused the refresh grant; sign in again", 401)
 		}
 	}
 	if cached := account.results[key]; cached != nil &&
@@ -295,8 +311,103 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 		}
 		account.uncertain[stored.RefreshToken] = time.Now().Add(refreshUncertainLifetime)
 	}
+	markRevoked := func() {
+		if account.revoked == nil {
+			account.revoked = make(map[string]struct{})
+		}
+		account.revoked[stored.RefreshToken] = struct{}{}
+	}
+	refreshStartedAt := time.Now()
 	var token tokenData
-	if err := request(ctx, chosen, callbackID, call, "POST", "/v2/plugin/auth/token/refresh", headers, []byte("{}"), &token); err != nil {
+	// Run single-use RT rotation in a detached bounded context so caller
+	// cancellation cannot abort the upstream exchange mid-flight without
+	// persisting the rotated token or marking the RT uncertain.
+	type refreshCallResult struct {
+		token tokenData
+		err   error
+	}
+	baseCtx := s.execCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	detachedCtx, cancelDetached := context.WithTimeout(baseCtx, refreshHTTPTimeout)
+	resCh := make(chan refreshCallResult, 1)
+	s.jobs.Add(1)
+	go func() {
+		defer s.jobs.Done()
+		defer cancelDetached()
+		var got tokenData
+		rErr := request(detachedCtx, chosen, callbackID, call, "POST", "/v2/plugin/auth/token/refresh", headers, []byte("{}"), &got)
+		resCh <- refreshCallResult{token: got, err: rErr}
+	}()
+	var errRefresh error
+	select {
+	case res := <-resCh:
+		token = res.token
+		errRefresh = res.err
+	case <-ctx.Done():
+		markUncertain()
+		// Wait briefly? No, return promptly to caller while detached goroutine
+		// persists rotated token if the exchange already committed upstream.
+		s.jobs.Add(1)
+		go func() {
+			defer s.jobs.Done()
+			res := <-resCh
+			if res.err != nil || !res.token.valid() {
+				return
+			}
+			nowLate := time.Now()
+			res.token.resolveExpiry(nowLate)
+			if newUID := jwtUID(res.token.AccessToken); newUID != "" && stored.UID != "" && newUID != stored.UID {
+				return
+			}
+			late := stored
+			late.AccessToken = res.token.AccessToken
+			if res.token.RefreshToken != "" {
+				late.RefreshToken = res.token.RefreshToken
+			}
+			if res.token.Domain != "" {
+				late.Domain = res.token.Domain
+			}
+			if res.token.TokenType != "" {
+				late.TokenType = res.token.TokenType
+			}
+			late.ExpiresAt = time.UnixMilli(res.token.ExpiresAt).UTC()
+			if res.token.RefreshExpiresAt > 0 {
+				rexp := time.UnixMilli(res.token.RefreshExpiresAt).UTC()
+				late.RefreshExpiresAt = &rexp
+			} else if res.token.RefreshToken != "" && res.token.RefreshToken != stored.RefreshToken {
+				late.RefreshExpiresAt = nil
+			}
+			saved := false
+			if pAuth, pErr := rotatedAuth(auth, late); pErr == nil {
+				if saveErr := hostAuthSaveCredential(call, hostAuthRecord{AuthIndex: "", FileName: auth.FileName, Stored: stored}, pAuth); saveErr == nil {
+					saved = true
+				}
+			}
+			s.mu.Lock()
+			acct := s.refreshes[auth.ID]
+			s.mu.Unlock()
+			if acct != nil {
+				select {
+				case acct.gate <- struct{}{}:
+					if saved {
+						delete(acct.uncertain, stored.RefreshToken)
+						acct.results[key] = &tokenRotation{sourceAccess: stored.AccessToken, next: late, at: time.Now()}
+					} else if res.token.RefreshToken != "" && res.token.RefreshToken != stored.RefreshToken {
+						if acct.unsaved == nil {
+							acct.unsaved = make(map[string]struct{})
+						}
+						acct.unsaved[stored.RefreshToken] = struct{}{}
+					}
+					<-acct.gate
+				default:
+				}
+			}
+		}()
+		return AuthData{}, ModelResponse{}, false, failure("request_cancelled", "WorkBuddy token refresh was cancelled or expired", 408)
+	}
+	if err := errRefresh; err != nil {
 		if detail, ok := errors.AsType[*upstreamError](err); ok {
 			if detail.status == 429 {
 				recordRateLimit(key, detail.retryAfter)
@@ -337,6 +448,7 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 				if isUpstream && finalDetail.authReason != "auth_gateway_unavailable" &&
 					(finalDetail.status == http.StatusUnauthorized || finalDetail.code == 12153 || finalDetail.authReason == "revoked" || finalDetail.authReason == "invalid_grant") {
 					if finalDetail.code == 12153 || finalDetail.authReason == "invalid_grant" || finalDetail.authReason == "revoked" {
+						markRevoked()
 						if opened, pause := s.sessionDead.recordHit(chosen.id, auth.ID, time.Now()); opened {
 							emitHostLog(call, callbackID, "warn", "WorkBuddy 12153 session-dead breaker opened", map[string]any{
 								"site":    chosen.id,
@@ -358,10 +470,13 @@ func (s *Service) renewAccount(ctx context.Context, auth AuthData, callbackID st
 	}
 	delete(account.rateLimitedUntil, key)
 	delete(account.uncertain, stored.RefreshToken)
-	s.sessionDead.recordSuccess(chosen.id)
+	s.sessionDead.recordSuccessAt(chosen.id, refreshStartedAt)
 	if !token.valid() {
 		markUncertain()
 		return AuthData{}, ModelResponse{}, false, failure("invalid_refresh_response", "WorkBuddy returned invalid renewed credentials", 502)
+	}
+	if newUID := jwtUID(token.AccessToken); newUID != "" && stored.UID != "" && newUID != stored.UID {
+		return AuthData{}, ModelResponse{}, false, failure("refresh_identity_mismatch", "WorkBuddy refresh returned credentials for a different user", 401)
 	}
 	now := time.Now()
 	token.resolveExpiry(now)

@@ -499,11 +499,8 @@ func TestRefreshCancellationDuringUpstreamDoesNotCacheResult(t *testing.T) {
 		t.Fatalf("cancelled upstream refresh = %v", err)
 	}
 	h.onRefresh = nil
-	result, err := invoke(s, context.Background(), "auth.refresh", refreshWire(auth), h.call)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.(workbuddy.RefreshResponse).Auth.Metadata["access_token"] != "access-next" || len(h.refreshes) != 2 || h.saves != 0 {
-		t.Fatal("cancelled refresh was cached or installed")
+	_, err = invoke(s, context.Background(), "auth.refresh", refreshWire(auth), h.call)
+	if detail, ok := errors.AsType[*workbuddy.Error](err); !ok || detail.Code != "refresh_uncertain" || detail.HTTPStatus != 502 || len(h.refreshes) != 1 {
+		t.Fatalf("expected cancelled in-flight refresh to mark RT uncertain and block replay, got err=%v calls=%d", err, len(h.refreshes))
 	}
 }

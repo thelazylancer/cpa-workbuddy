@@ -45,6 +45,7 @@ func consumeChatStreamWithOptions(read func() ([]byte, bool, error), model strin
 	var decoder eventStreamDecoder
 	var done bool
 	var dsmlRepair *dsmlMarkupRepair
+	var thinkSplit thinkTagSplitter
 	var recoveredStreamFrames [][]byte
 	var recoveredAnyDSML bool
 	if opts.recoverMarkup && emit != nil && len(opts.allowedTools) > 0 {
@@ -79,6 +80,9 @@ func consumeChatStreamWithOptions(read func() ([]byte, bool, error), model strin
 		if eventName == "error" || chatHasJSONValue(chunk["error"]) || chatHasErrorCode(chunk["code"]) {
 			if chatClientRejected(chunk) {
 				return failure("upstream_client_version_rejected", "WorkBuddy client version rejected", 502)
+			}
+			if wbErr := classifyStreamErrorPayload(payload); wbErr != nil && wbErr.UpstreamCode != "" && wbErr.Code != "upstream_unavailable" && wbErr.Code != "upstream_stream_error" {
+				return wbErr
 			}
 			return failure("upstream_stream_error", "WorkBuddy chat stream failed", 502)
 		}
@@ -157,6 +161,29 @@ func consumeChatStreamWithOptions(read func() ([]byte, bool, error), model strin
 				if json.Unmarshal(raw, &text) != nil || choice.finished && text != "" {
 					return malformed()
 				}
+				if key == "content" && emit != nil && index == 0 && len(choice.tools) == 0 &&
+					(thinkSplit.hasPending() || strings.Contains(text, "<")) {
+					cPart, rPart := thinkSplit.feed(text)
+					if rPart != "" {
+						var existingR string
+						if rawR, hasR := delta["reasoning_content"]; hasR {
+							_ = json.Unmarshal(rawR, &existingR)
+						}
+						if encR, err := json.Marshal(existingR + rPart); err == nil {
+							delta["reasoning_content"] = encR
+							choiceModified = true
+						}
+					}
+					if cPart != text {
+						text = cPart
+						encoded, err := json.Marshal(text)
+						if err != nil {
+							return malformed()
+						}
+						delta[key] = encoded
+						choiceModified = true
+					}
+				}
 				if key == "content" && dsmlRepair != nil && index == 0 && len(choice.tools) == 0 &&
 					(dsmlRepair.hasPending() || strings.Contains(text, "<") || strings.Contains(text, "DSML") || strings.Contains(text, "｜")) {
 					rewritten, calls := dsmlRepair.feed(text)
@@ -196,11 +223,36 @@ func consumeChatStreamWithOptions(read func() ([]byte, bool, error), model strin
 				if reason == "function_call" {
 					return failure("unsupported_upstream_response", "WorkBuddy returned legacy function calls", 502)
 				}
+				if reason == "error" {
+					return failure("upstream_stream_error", "WorkBuddy stream terminated with error finish_reason", 502)
+				}
 				if !choice.completeTools() || reason == "tool_calls" && len(choice.tools) == 0 {
 					return malformed()
 				}
 				if emit == nil && reason == "length" && choice.hasTruncatedTools() {
 					return failure("upstream_stream_incomplete", "WorkBuddy truncated tool call arguments before completion", 502)
+				}
+				if emit != nil && index == 0 && thinkSplit.hasPending() {
+					cTail, rTail := thinkSplit.flush()
+					if cTail != "" || rTail != "" {
+						if delta == nil {
+							delta = make(map[string]json.RawMessage)
+						}
+						if cTail != "" {
+							existing := compatibilityString(delta["content"])
+							if encoded, err := json.Marshal(existing + cTail); err == nil {
+								delta["content"] = encoded
+								choiceModified = true
+							}
+						}
+						if rTail != "" {
+							existingR := compatibilityString(delta["reasoning_content"])
+							if encoded, err := json.Marshal(existingR + rTail); err == nil {
+								delta["reasoning_content"] = encoded
+								choiceModified = true
+							}
+						}
+					}
 				}
 				if dsmlRepair != nil && index == 0 && dsmlRepair.hasPending() {
 					tail := dsmlRepair.flush()
@@ -275,6 +327,11 @@ func consumeChatStreamWithOptions(read func() ([]byte, bool, error), model strin
 					return malformed()
 				}
 				chunk["choices"] = encoded
+			}
+			if rawUsage, ok := chunk["usage"]; ok && chatHasJSONValue(rawUsage) {
+				if synced, updated := syncUsageCacheReadFields(rawUsage); updated {
+					chunk["usage"] = synced
+				}
 			}
 			chunk["model"] = modelJSON
 			raw, err := json.Marshal(chunk)
@@ -411,6 +468,14 @@ func consumeChatStreamWithOptions(read func() ([]byte, bool, error), model strin
 				}
 			}
 		}
+		if rStr, okR := message["reasoning_content"].(string); okR {
+			if cStr, okC := message["content"].(string); okC {
+				stripped := stripReasoningEcho(rStr, cStr)
+				if stripped != cStr {
+					message["content"] = stripped
+				}
+			}
+		}
 		messageJSON, err := json.Marshal(message)
 		if err != nil {
 			return nil, malformed()
@@ -421,6 +486,11 @@ func consumeChatStreamWithOptions(read func() ([]byte, bool, error), model strin
 	choicesJSON, err := json.Marshal(outChoices)
 	if err != nil {
 		return nil, malformed()
+	}
+	if rawUsage, ok := top["usage"]; ok && chatHasJSONValue(rawUsage) {
+		if synced, updated := syncUsageCacheReadFields(rawUsage); updated {
+			top["usage"] = synced
+		}
 	}
 	top["choices"] = choicesJSON
 	top["model"] = modelJSON
@@ -462,6 +532,48 @@ func chatEmptyFunctionCall(raw json.RawMessage) bool {
 
 func chatHasErrorCode(raw json.RawMessage) bool {
 	return chatHasJSONValue(raw) && !bytes.Equal(bytes.TrimSpace(raw), []byte("0")) && !bytes.Equal(bytes.TrimSpace(raw), []byte(`"0"`))
+}
+
+// syncUsageCacheReadFields aligns existing top-level cached_tokens and
+// cache_read_input_tokens fields with prompt_tokens_details.cached_tokens when
+// WorkBuddy reports 0 at top level beside a non-zero detail value.
+// It never invents top-level fields that upstream did not send.
+func syncUsageCacheReadFields(raw json.RawMessage) (json.RawMessage, bool) {
+	var usage map[string]json.RawMessage
+	if json.Unmarshal(raw, &usage) != nil || usage == nil {
+		return raw, false
+	}
+	var details map[string]json.RawMessage
+	if rawDetails, ok := usage["prompt_tokens_details"]; !ok || json.Unmarshal(rawDetails, &details) != nil || details == nil {
+		return raw, false
+	}
+	var detailCached int64
+	if rawCached, ok := details["cached_tokens"]; !ok || json.Unmarshal(rawCached, &detailCached) != nil || detailCached <= 0 {
+		return raw, false
+	}
+	changed := false
+	for _, key := range [...]string{"cached_tokens", "cache_read_input_tokens"} {
+		existingRaw, exists := usage[key]
+		if !exists {
+			continue
+		}
+		var existing int64
+		if json.Unmarshal(existingRaw, &existing) != nil {
+			continue
+		}
+		if existing < detailCached {
+			usage[key] = json.RawMessage(strconv.FormatInt(detailCached, 10))
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	encoded, err := json.Marshal(usage)
+	if err != nil {
+		return raw, false
+	}
+	return encoded, true
 }
 
 func chatClientRejected(value map[string]json.RawMessage) bool {

@@ -261,6 +261,7 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 	resumeEnabled := s.Config().StreamResumeEnabled && streaming && !prepared.messages && prepared.translation == nil && catalogModelIsFree(prepared.catalog)
 
 	for range maxChatAttempts {
+		attemptStartedAt := time.Now()
 		curOrigin := extractURLOrigin(prepared.request.URL)
 		if curOrigin != "" {
 			triedOrigins[curOrigin] = true
@@ -407,7 +408,7 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 				continue
 			}
 			// Intl /console/chat/completions fallback on confirmed 11128 channel check.
-			if !httpErr.NoRetry && httpErr.RetryAfter == "" && !prepared.messages && !consoleRetried && reqSiteID == "workbuddy-ai" &&
+			if (!httpErr.NoRetry || httpErr.Code == "channel_rejected") && httpErr.RetryAfter == "" && !prepared.messages && !consoleRetried && reqSiteID == "workbuddy-ai" &&
 				isConfirmedChannelCheck(opened.StatusCode, body) &&
 				strings.Contains(prepared.request.URL, "/v2/chat/completions") {
 				consoleRetried = true
@@ -435,7 +436,7 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 		if curOrigin != "" && reqSiteID == "workbuddy" {
 			s.recordOriginSuccess(curOrigin)
 		}
-		s.sessionDead.recordSuccess(reqSiteID)
+		s.sessionDead.recordSuccessAt(reqSiteID, attemptStartedAt)
 		if ctx.Err() != nil {
 			closeErr := cleanup()
 			return nil, errors.Join(failure("request_cancelled", "WorkBuddy request was cancelled or expired", 408), closeErr), false

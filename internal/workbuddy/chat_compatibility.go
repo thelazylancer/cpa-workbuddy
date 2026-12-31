@@ -41,7 +41,6 @@ var (
 
 func compatibilitySystemOnly(text string) string {
 	text = compatibilityWorkspaceRootRE.ReplaceAllString(text, "root of the workspace")
-	text = compatibilityBare11128RE.ReplaceAllString(text, "11-128")
 	return text
 }
 
@@ -305,6 +304,7 @@ func normalizeHarnessBody(body map[string]json.RawMessage, nativeMessages bool) 
 			var hidden bool
 			content, hidden, err = compatibilityText(content, func(text string) string {
 				out := compatibilityDsh(text, role != "system" && role != "developer")
+				out = compatibilityBare11128RE.ReplaceAllString(out, "11-128")
 				if role == "system" || role == "developer" {
 					out = compatibilitySystemOnly(out)
 				}
@@ -322,7 +322,7 @@ func normalizeHarnessBody(body map[string]json.RawMessage, nativeMessages bool) 
 			for _, rKey := range []string{"reasoning", "reasoning_content"} {
 				if rawR, exists := message[rKey]; exists && len(bytes.TrimSpace(rawR)) > 0 && bytes.TrimSpace(rawR)[0] == '"' {
 					orig := compatibilityString(rawR)
-					scrubbed := scrubModelIdentityLeak(orig)
+					scrubbed := scrubModelIdentityLeak(compatibilityDsh(orig, true))
 					if scrubbed != orig {
 						if err := compatibilitySet(message, rKey, scrubbed); err != nil {
 							return err

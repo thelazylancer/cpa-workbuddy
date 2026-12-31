@@ -8,6 +8,7 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -532,4 +533,128 @@ func toolCallDeltaFrames(calls []recoveredToolCall, modelJSON json.RawMessage) [
 		frames = append(frames, frame)
 	}
 	return frames
+}
+
+var thinkTagPairs = []struct {
+	open  string
+	close string
+}{
+	{open: "<thinking>", close: "</thinking>"},
+	{open: "<think>", close: "</think>"},
+}
+
+// thinkTagSplitter incrementally separates <thinking>...</thinking> and
+// <think>...</think> blocks from streaming delta.content into reasoning_content.
+type thinkTagSplitter struct {
+	hold    string
+	inThink bool
+	close   string
+}
+
+func (s *thinkTagSplitter) hasPending() bool {
+	return s.inThink || s.hold != ""
+}
+
+func endsPartialLiteral(text string, candidates ...string) bool {
+	if text == "" {
+		return false
+	}
+	low := strings.ToLower(text)
+	for _, c := range candidates {
+		maxLen := min(len(c)-1, len(low))
+		for size := 1; size <= maxLen; size++ {
+			if strings.HasPrefix(c, low[len(low)-size:]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *thinkTagSplitter) feed(text string) (contentOut, reasoningOut string) {
+	buf := s.hold + text
+	s.hold = ""
+	var content, reasoning strings.Builder
+
+	for len(buf) > 0 {
+		low := strings.ToLower(buf)
+		if !s.inThink {
+			bestIdx := -1
+			chosen := thinkTagPairs[0]
+			for _, pair := range thinkTagPairs {
+				if idx := strings.Index(low, pair.open); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+					bestIdx = idx
+					chosen = pair
+				}
+			}
+			if bestIdx < 0 {
+				if endsPartialLiteral(buf, "<thinking>", "<think>") {
+					// Emit everything strictly before the trailing '<' candidate.
+					cut := strings.LastIndexByte(buf, '<')
+					if cut >= 0 && endsPartialLiteral(buf[cut:], "<thinking>", "<think>") {
+						content.WriteString(buf[:cut])
+						s.hold = buf[cut:]
+						break
+					}
+				}
+				content.WriteString(buf)
+				break
+			}
+			content.WriteString(buf[:bestIdx])
+			buf = buf[bestIdx+len(chosen.open):]
+			s.inThink = true
+			s.close = chosen.close
+			continue
+		}
+		endIdx := strings.Index(low, s.close)
+		if endIdx < 0 {
+			if endsPartialLiteral(buf, s.close) {
+				cut := strings.LastIndexByte(buf, '<')
+				if cut >= 0 && endsPartialLiteral(buf[cut:], s.close) {
+					reasoning.WriteString(buf[:cut])
+					s.hold = buf[cut:]
+					break
+				}
+			}
+			reasoning.WriteString(buf)
+			break
+		}
+		reasoning.WriteString(buf[:endIdx])
+		buf = buf[endIdx+len(s.close):]
+		s.inThink = false
+		s.close = ""
+	}
+	return content.String(), reasoning.String()
+}
+
+func (s *thinkTagSplitter) flush() (contentOut, reasoningOut string) {
+	if s.hold == "" {
+		s.inThink = false
+		s.close = ""
+		return "", ""
+	}
+	out := s.hold
+	wasThink := s.inThink
+	s.hold = ""
+	s.inThink = false
+	s.close = ""
+	if wasThink {
+		return "", out
+	}
+	return out, ""
+}
+
+// stripReasoningEcho removes a duplicated leading reasoning prefix from
+// final content when upstream echoes verbatim reasoning (>= 16 chars) into
+// the assistant message body.
+func stripReasoningEcho(reasoning, content string) string {
+	r := strings.TrimSpace(reasoning)
+	if len(r) < 16 || content == "" {
+		return content
+	}
+	trimmed := strings.TrimLeftFunc(content, unicode.IsSpace)
+	if strings.HasPrefix(trimmed, r) {
+		return strings.TrimLeftFunc(trimmed[len(r):], unicode.IsSpace)
+	}
+	return content
 }

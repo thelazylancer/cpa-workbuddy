@@ -83,6 +83,36 @@ func isAuthGatewayUnavailable(status int, headers map[string][]string, body []by
 		strings.Contains(low, "authorization required")
 }
 
+var deadSessionRefreshPhrases = []string{
+	"offline user session not found",
+	"session expired",
+	"session is not active",
+	"session inactive",
+	"invalid session",
+	"session not found",
+	"refresh token expired",
+	"refresh token is expired",
+	"refresh token invalid",
+	"invalid refresh token",
+	"refresh token not found",
+	"token is not active",
+	"token not active",
+	"refresh_token_expired",
+}
+
+func isDeadSessionRefreshMessage(text string) bool {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" {
+		return false
+	}
+	for _, phrase := range deadSessionRefreshPhrases {
+		if strings.Contains(low, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
 func authenticationReason(status int, headers map[string][]string, body []byte) string {
 	if status < 400 || status >= 500 {
 		return ""
@@ -105,9 +135,15 @@ func authenticationReason(status int, headers map[string][]string, body []byte) 
 	var response struct {
 		Code               json.RawMessage `json:"code"`
 		Error              json.RawMessage `json:"error"`
+		Msg                string          `json:"msg"`
+		Message            string          `json:"message"`
+		ErrorDescription   string          `json:"error_description"`
 		ExternalRevocation bool            `json:"externalRevocation"`
 	}
 	if json.Unmarshal(body, &response) != nil {
+		if (status == http.StatusBadRequest || status == http.StatusUnauthorized || status == http.StatusForbidden) && isDeadSessionRefreshMessage(string(body)) {
+			return "invalid_grant"
+		}
 		return ""
 	}
 	if response.ExternalRevocation {
@@ -117,18 +153,26 @@ func authenticationReason(status int, headers map[string][]string, body []byte) 
 		return "invalid_grant"
 	}
 	var name string
+	var nestedMsg string
 	if json.Unmarshal(response.Error, &name) != nil {
 		var detail struct {
-			Type string `json:"type"`
-			Code string `json:"code"`
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+			Msg     string `json:"msg"`
 		}
-		if json.Unmarshal(response.Error, &detail) != nil {
-			return ""
+		if json.Unmarshal(response.Error, &detail) == nil {
+			name = detail.Code
+			if name == "" {
+				name = detail.Type
+			}
+			nestedMsg = detail.Message
+			if nestedMsg == "" {
+				nestedMsg = detail.Msg
+			}
 		}
-		name = detail.Code
-		if name == "" {
-			name = detail.Type
-		}
+	} else {
+		nestedMsg = name
 	}
 	switch name {
 	case "invalid_grant":
@@ -138,6 +182,13 @@ func authenticationReason(status int, headers map[string][]string, body []byte) 
 	case "invalid_token":
 		if status == 401 {
 			return "invalid_token"
+		}
+	}
+	if status == http.StatusBadRequest || status == http.StatusUnauthorized || status == http.StatusForbidden {
+		for _, candidate := range [...]string{response.Msg, response.Message, response.ErrorDescription, nestedMsg} {
+			if isDeadSessionRefreshMessage(candidate) {
+				return "invalid_grant"
+			}
 		}
 	}
 	return ""

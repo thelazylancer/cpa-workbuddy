@@ -401,7 +401,9 @@ func (s *Service) buildDashboard(ctx context.Context, callbackID string, call fu
 			} else {
 				cached := s.cachedBilling(accountBillingKey(e.ID, e.AuthIndex))
 				item.Quota = cached.Quota
-				item.DailyStatus = cached.DailyStatus
+				if cached.DailyStatus != nil && (cached.DailyStatus.SessionKey == "" || rErr != nil || cached.DailyStatus.SessionKey == dailySessionKey(rec.Stored)) {
+					item.DailyStatus = cached.DailyStatus
+				}
 			}
 			item.Session = s.sessionPresenceSnapshot(e.ID)
 			item.ModelCooldowns = s.modelCooldownsFor(e.ID, e.AuthIndex)

@@ -16,6 +16,7 @@ const (
 
 type sessionDeadSiteState struct {
 	hits      map[string]time.Time
+	openedAt  time.Time
 	openUntil time.Time
 }
 
@@ -74,6 +75,7 @@ func (g *sessionDeadGate) recordHit(siteID, authID string, now time.Time) (opene
 	}
 	entry.hits[authID] = now
 	if len(entry.hits) >= sessionDeadMinHits && !entry.openUntil.After(now) {
+		entry.openedAt = now
 		entry.openUntil = now.Add(sessionDeadPause)
 		return true, sessionDeadPause
 	}
@@ -81,10 +83,24 @@ func (g *sessionDeadGate) recordHit(siteID, authID string, now time.Time) (opene
 }
 
 func (g *sessionDeadGate) recordSuccess(siteID string) {
+	g.recordSuccessAt(siteID, time.Time{})
+}
+
+// recordSuccessAt clears an open breaker only if the succeeding request started
+// at or after the breaker opened, preventing stale in-flight completions from
+// clearing a newer 12153 hold.
+func (g *sessionDeadGate) recordSuccessAt(siteID string, startedAt time.Time) {
 	if g == nil || siteID == "" {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	entry := g.sites[siteID]
+	if entry == nil {
+		return
+	}
+	if !entry.openedAt.IsZero() && !startedAt.IsZero() && startedAt.Before(entry.openedAt) {
+		return
+	}
 	delete(g.sites, siteID)
 }

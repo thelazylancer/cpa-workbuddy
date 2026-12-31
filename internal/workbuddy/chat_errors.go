@@ -48,16 +48,83 @@ func sanitizeLogError(raw string) string {
 const (
 	chatErrorLimit = 64 << 10
 
-	// chatQuotaResetLimit caps body-derived cooldown hints at one day so a
-	// corrupt upstream resetAt value cannot park a model for weeks.
-	chatQuotaResetLimit = 24 * time.Hour
+	// chatQuotaResetLimit caps body-derived cooldown hints at 7 days so
+	// weekly resets (e.g. 6004) are preserved while corrupt values cannot
+	// park a model indefinitely.
+	chatQuotaResetLimit = 7 * 24 * time.Hour
 )
 
+var legacyUnquoted11128RE = regexp.MustCompile(`(:\s*)11-128(\s*[,}])`)
+
+// normalizeLegacyUnquotedCode quotes legacy unquoted `"code": 11-128` tokens
+// only when the resulting document becomes valid JSON.
+func normalizeLegacyUnquotedCode(body []byte) []byte {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' || json.Valid(trimmed) {
+		return body
+	}
+	if !legacyUnquoted11128RE.Match(trimmed) {
+		return body
+	}
+	fixed := legacyUnquoted11128RE.ReplaceAll(trimmed, []byte(`${1}"11-128"${2}`))
+	if json.Valid(fixed) {
+		return fixed
+	}
+	return body
+}
+
 type upstreamFailure struct {
-	codes      []string
-	resetAt    int64
-	retryAfter string
-	noRetry    bool
+	codes                 []string
+	envelopeText          string
+	channelCheckConfirmed bool
+	contentBlocked        bool
+	ambiguous11128        bool
+	resetAt               int64
+	retryAfter            string
+	noRetry               bool
+}
+
+func extractEnvelopeTextField(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var m map[string]string
+	if json.Unmarshal(raw, &m) == nil && len(m) > 0 {
+		var parts []string
+		for _, k := range [...]string{"zh", "zh-CN", "zh_CN", "en", "en-US"} {
+			if v := strings.TrimSpace(m[k]); v != "" {
+				parts = append(parts, v)
+			}
+		}
+		if len(parts) == 0 {
+			for _, v := range m {
+				if t := strings.TrimSpace(v); t != "" {
+					parts = append(parts, t)
+				}
+			}
+		}
+		return strings.Join(parts, " ")
+	}
+	return ""
+}
+
+func isChannelPhrase(text string) bool {
+	lower := strings.ToLower(text)
+	return strings.Contains(text, "渠道校验") ||
+		strings.Contains(text, "渠道校驗") ||
+		strings.Contains(lower, "channel verification") ||
+		strings.Contains(lower, "official client") ||
+		strings.Contains(lower, "unapproved channel") ||
+		strings.Contains(lower, "illegal api invocation")
+}
+
+func isContentBlockedPhrase(text string) bool {
+	return strings.Contains(strings.ToLower(text), "blocked by security policy")
 }
 
 func readUpstreamRetryAfter(value map[string]json.RawMessage) string {
@@ -78,7 +145,9 @@ func readUpstreamRetryAfter(value map[string]json.RawMessage) string {
 }
 
 func readUpstreamFailure(body []byte) upstreamFailure {
+	body = normalizeLegacyUnquotedCode(body)
 	var result upstreamFailure
+	var envParts []string
 	unwrappedMsg := false
 	var visit func(json.RawMessage, int)
 	visit = func(raw json.RawMessage, depth int) {
@@ -95,7 +164,8 @@ func readUpstreamFailure(body []byte) upstreamFailure {
 			}
 			return
 		}
-		for _, name := range [...]string{"internal_code", "code", "type"} {
+		var nodeCodes []string
+		for _, name := range [...]string{"internal_code", "code", "errCode", "error_code", "type"} {
 			var code string
 			if json.Unmarshal(value[name], &code) != nil {
 				var number json.Number
@@ -105,7 +175,25 @@ func readUpstreamFailure(body []byte) upstreamFailure {
 			}
 			if upstreamCodeValue(code) {
 				result.codes = append(result.codes, code)
+				nodeCodes = append(nodeCodes, code)
 			}
+		}
+		var nodeParts []string
+		for _, field := range [...]string{"msg", "message", "error_description", "displayMsg", "displayTips"} {
+			if txt := extractEnvelopeTextField(value[field]); txt != "" {
+				nodeParts = append(nodeParts, txt)
+				envParts = append(envParts, txt)
+			}
+		}
+		nodeText := strings.Join(nodeParts, " ")
+		nodeLow := strings.ToLower(nodeText)
+		has11128 := slices.Contains(nodeCodes, "11128") || slices.Contains(nodeCodes, "11-128")
+		if slices.Contains(nodeCodes, "content_blocked") || (has11128 && isContentBlockedPhrase(nodeText)) {
+			result.contentBlocked = true
+		} else if slices.Contains(nodeCodes, "channel_check_rejected") || (has11128 && isChannelPhrase(nodeText)) {
+			result.channelCheckConfirmed = true
+		} else if has11128 && !strings.Contains(nodeLow, "conversation id missing") {
+			result.ambiguous11128 = true
 		}
 		if result.resetAt == 0 {
 			result.resetAt = upstreamResetAt(value)
@@ -152,6 +240,14 @@ func readUpstreamFailure(body []byte) upstreamFailure {
 		visit(value["data"], depth+1)
 	}
 	visit(body, 0)
+	result.envelopeText = strings.Join(envParts, " ")
+	// Resolve mutually exclusive classification when nested envelopes carry both.
+	if result.contentBlocked {
+		result.channelCheckConfirmed = false
+		result.ambiguous11128 = false
+	} else if result.channelCheckConfirmed {
+		result.ambiguous11128 = false
+	}
 	return result
 }
 
@@ -228,7 +324,10 @@ func chatCorrectionSignals(status int, body []byte) (refused, afterTools bool) {
 	}
 	text := strings.ToLower(string(body))
 	detail := readUpstreamFailure(body)
-	refused = detail.has("11128") || detail.has("11-128") || channelCheckCodeRE.Match(body) || strings.Contains(text, "unapproved channel") || strings.Contains(text, "illegal api invocation")
+	if !detail.contentBlocked {
+		refused = detail.channelCheckConfirmed || detail.ambiguous11128 ||
+			(detail.envelopeText == "" && (channelCheckCodeRE.Match(body) || strings.Contains(text, "unapproved channel") || strings.Contains(text, "illegal api invocation")))
+	}
 	afterTools = detail.has("11153") || strings.Contains(text, "must end with a user message")
 	return refused, afterTools
 }
@@ -289,8 +388,15 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 		code, message, matched = "thinking_signature_rejected", "WorkBuddy rejected a Messages thinking signature", "11159"
 	case upstream.has("11153"):
 		code, message, matched = "tool_continuation_rejected", "WorkBuddy rejected the tool continuation shape", "11153"
-	case upstream.has("11128") || upstream.has("11-128") || channelCheckCodeRE.Match(body) || strings.Contains(text, "unapproved channel") || strings.Contains(text, "illegal api invocation"):
+	case upstream.contentBlocked:
+		code, message, matched = "content_blocked", "WorkBuddy blocked the request under security policy", "11128"
+		upstream.noRetry = true
+	case upstream.channelCheckConfirmed || (upstream.envelopeText == "" && (channelCheckCodeRE.Match(body) || isChannelPhrase(string(body)))):
 		code, message, matched = "channel_rejected", "WorkBuddy rejected the client prompt shape", "11128"
+		upstream.noRetry = true
+	case upstream.ambiguous11128:
+		code, message, matched = "request_rejected", "WorkBuddy rejected the request", "11128"
+		upstream.noRetry = true
 	case upstream.has("6020") || upstream.has("6021") || upstream.has("6022") || (status == http.StatusTooManyRequests && strings.Contains(text, "queue.waiting.title")):
 		code, message, status = "upstream_queue_waiting", "WorkBuddy capacity queue is waiting; retry later without cooling the account", http.StatusTooManyRequests
 		switch {
@@ -366,6 +472,9 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 	retryAfter, headerOverDay := parseRetryAfterHeader(headers)
 	if (retryAfter == "" || headerOverDay) && upstream.retryAfter != "" {
 		retryAfter = upstream.retryAfter
+	}
+	if code == "channel_rejected" || code == "content_blocked" || code == "request_rejected" {
+		retryAfter = ""
 	}
 	if code == "account_restricted" && retryAfter == "" {
 		retryAfter = "86400"
