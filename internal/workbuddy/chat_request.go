@@ -184,6 +184,7 @@ func (s *Service) prepareChatWithOverride(req executorRequest, overrideUpstreamM
 	attendChatRequest(headers, req, body, messages)
 	wireMessages := make([]map[string]json.RawMessage, 0, len(messages))
 	for _, message := range messages {
+		delete(message.fields, "token_count")
 		wireMessages = append(wireMessages, message.fields)
 	}
 	body["messages"], err = json.Marshal(wireMessages)

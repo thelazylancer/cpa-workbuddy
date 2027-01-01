@@ -402,3 +402,20 @@ func TestChatRequestToolDisableFormsProduceTextRequests(t *testing.T) {
 		}
 	}
 }
+
+func TestChatRequestStripsMessageTokenCountHint(t *testing.T) {
+	s := workbuddy.New()
+	defer s.Close()
+	auth := parsedIdentity(t, "workbuddy", "")
+	payload := []byte(`{"messages":[{"role":"user","content":"hello","token_count":42},{"role":"assistant","content":"hi","token_count":5}]}`)
+	body := requestProtocolBody(t, executeRequestProtocol(t, s, requestProtocolInput(auth, "wb/glm-5.3", payload)))
+	var msgs []map[string]any
+	if err := json.Unmarshal(body["messages"], &msgs); err != nil {
+		t.Fatalf("unmarshal upstream messages: %v", err)
+	}
+	for i, msg := range msgs {
+		if _, exists := msg["token_count"]; exists {
+			t.Fatalf("message[%d] forwarded client hint token_count upstream: %+v", i, msg)
+		}
+	}
+}
