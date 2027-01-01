@@ -252,11 +252,13 @@ func (s *Service) probeHiddenAuthOnLargeReset(ctx context.Context, req executorR
 
 func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, streaming bool, call func(string, []byte) ([]byte, error), prepared preparedChat, finish func(), allowAdvance, hasRemainingFree bool) (any, error, bool) {
 	signatureCorrected := false
+	badImageRetries := 0
 	queueRetried := false
 	consoleRetried := false
 	triedOrigins := make(map[string]bool)
 	reqSiteID, reqRestrictionSig := s.restrictionKeyForRequest(req)
-	const maxChatAttempts = 6
+	const maxBadImageRetries = 3
+	const maxChatAttempts = 8
 	firstEventTimeout := s.effectiveFirstEventTimeout(allowAdvance)
 	resumeEnabled := s.Config().StreamResumeEnabled && streaming && !prepared.messages && prepared.translation == nil && catalogModelIsFree(prepared.catalog)
 
@@ -393,6 +395,29 @@ func (s *Service) runPreparedChat(ctx context.Context, req executorRequest, stre
 						prepared.body = nextBody
 					}
 					signatureCorrected = true
+					continue
+				}
+			}
+			// Strip a single bad image block (unsupported_image_format) and retry the same
+			// account without penalizing it or rotating away.
+			if badImageRetries < maxBadImageRetries && opened.StatusCode == http.StatusBadRequest && prepared.body != nil && isBadImageFormat(body) {
+				if fixedMsgs, ok := stripBadImageFromMessages(prepared.body["messages"], string(body)); ok {
+					badImageRetries++
+					prepared.body["messages"] = json.RawMessage(fixedMsgs)
+					if err := prepared.encodeBody(); err != nil {
+						return nil, errors.Join(err, closeErr), false
+					}
+					emitHostLog(call, req.HostCallbackID, "warn", "WorkBuddy stripped bad image part and retrying", map[string]any{
+						"model":   prepared.upstreamModel,
+						"attempt": badImageRetries,
+					})
+					delay := 200 * time.Millisecond
+					if testing.Testing() {
+						delay = 10 * time.Millisecond
+					}
+					if err := sleepCtx(ctx, delay); err != nil {
+						return nil, errors.Join(failure("request_cancelled", "WorkBuddy request was cancelled or expired", 408), closeErr), false
+					}
 					continue
 				}
 			}
